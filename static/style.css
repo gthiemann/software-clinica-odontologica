@@ -1,0 +1,37 @@
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f4f7f9;color:#1c2b33}
+a{color:#0b6e7d}
+.topo{display:flex;flex-wrap:wrap;gap:.6rem 1.2rem;align-items:center;background:#0b5563;color:#fff;padding:.6rem 1rem}
+.topo a{color:#fff;text-decoration:none}
+.marca{font-weight:700;font-size:1.05rem}
+.topo nav{display:flex;flex-wrap:wrap;gap:1rem;flex:1}
+.topo nav a{opacity:.92}.topo nav a:hover{opacity:1;text-decoration:underline}
+.sair{display:flex;gap:.5rem;align-items:center;font-size:.9rem}
+.container{max-width:1100px;margin:0 auto;padding:1rem}
+.cartao{background:#fff;border:1px solid #dde6ea;border-radius:10px;padding:1rem 1.2rem;margin:1rem 0;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+.login{max-width:380px;margin:8vh auto}
+.grade-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:1rem}
+.numero{text-align:center;color:#456}
+.numero span{display:block;font-size:1.7rem;font-weight:700;color:#0b5563}
+label{display:block;margin:.55rem 0;font-size:.92rem;color:#345}
+input,select,textarea{width:100%;padding:.55rem;border:1px solid #b9ccd3;border-radius:6px;font:inherit;margin-top:.2rem;background:#fff}
+textarea{min-height:90px}
+.linha{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:0 1rem}
+button,.botao{background:#e7f0f3;border:1px solid #b9ccd3;border-radius:6px;padding:.5rem .9rem;font:inherit;cursor:pointer;color:#0b5563;text-decoration:none;display:inline-block}
+button.primario{background:#0b6e7d;color:#fff;border-color:#0b6e7d;font-weight:600}
+button:hover,.botao:hover{filter:brightness(.96)}
+table{width:100%;border-collapse:collapse;font-size:.95rem}
+th,td{text-align:left;padding:.45rem .4rem;border-bottom:1px solid #e4ecef;vertical-align:top}
+.alerta{padding:.7rem 1rem;border-radius:8px;margin:.6rem 0}
+.alerta.ok{background:#e2f4e5;border:1px solid #9fd3a8}
+.alerta.erro{background:#fde7e7;border:1px solid #f0b3b3}
+.status{padding:.1rem .5rem;border-radius:20px;background:#e7f0f3;font-size:.85rem;white-space:nowrap}
+.status.confirmado,.status.atendido,.status.aprovado{background:#d9f0dd}
+.status.faltou,.status.cancelado,.status.recusado{background:#f6dcdc}
+.busca{display:flex;gap:.5rem}.busca input{flex:1}
+.inline{display:inline-flex;gap:.3rem;align-items:center}
+.inline select,.inline input{width:auto;margin:0;padding:.3rem}
+h1{font-size:1.45rem}h2{font-size:1.15rem}
+.mutado{color:#678;font-size:.9rem}
+@media(max-width:640px){table{font-size:.88rem}.container{padding:.6rem}}
+@media print{.topo,.nao-imprimir{display:none}body{background:#fff}}

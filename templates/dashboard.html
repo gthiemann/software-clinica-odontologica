@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Hoje, {{ today.strftime('%d/%m/%Y') }}</h1>
+<div class="grade-cards">
+  <div class="cartao numero"><span>{{ todays|length }}</span>consultas hoje</div>
+  <div class="cartao numero"><span>{{ pending }}</span>confirmações pendentes (hoje/amanhã)</div>
+  <div class="cartao numero"><span>{{ low|length + soon|length }}</span>alertas de estoque</div>
+  <div class="cartao numero"><span>{{ fmt_money(received_today) }}</span>recebido hoje · {{ fmt_money(received_month) }} no mês</div>
+</div>
+
+<section class="cartao">
+  <h2>Agenda de hoje <a class="botao" href="{{ url_for('agenda') }}">abrir agenda</a></h2>
+  {% if todays %}
+  <table><tr><th>Hora</th><th>Paciente</th><th>Dentista</th><th>Procedimento</th><th>Status</th></tr>
+  {% for a in todays %}
+    <tr><td>{{ a.starts_at.strftime('%H:%M') }}</td>
+    <td><a href="{{ url_for('patient_detail', pid=a.patient_id) }}">{{ a.patient.name }}</a>
+    {% if a.patient.alerts %} ⚠️{% endif %}</td>
+    <td>{{ a.dentist.name }}</td><td>{{ a.procedure }}</td>
+    <td><span class="status {{ a.status }}">{{ a.status }}</span></td></tr>
+  {% endfor %}</table>
+  {% else %}<p>Nenhuma consulta agendada para hoje.</p>{% endif %}
+</section>
+
+{% if low or soon %}
+<section class="cartao">
+  <h2>⚠️ Alertas de estoque <a class="botao" href="{{ url_for('stock') }}">abrir estoque</a></h2>
+  <ul>
+  {% for p in low %}<li><strong>{{ p.name }}</strong>: saldo {{ p.balance }} {{ p.unit }}(s), mínimo {{ p.min_stock }}</li>{% endfor %}
+  {% for l in soon %}<li><strong>{{ l.product.name }}</strong> lote {{ l.batch or l.code }} vence em {{ l.expiry.strftime('%d/%m/%Y') }} (saldo {{ l.qty_balance }})</li>{% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% endblock %}

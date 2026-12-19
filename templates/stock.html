@@ -1,0 +1,129 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Estoque</h1>
+
+<section class="cartao">
+  <h2>Baixa por QR / código do lote</h2>
+  <form method="post" action="{{ url_for('stock_out') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Código do lote (leia o QR, use leitor USB ou digite)
+        <input name="code" id="codigo" value="{{ code }}" placeholder="LOTE-000001-AB12" autofocus></label>
+      <label>Quantidade <input name="qty" type="number" value="1" min="1"></label>
+      <label>Motivo
+        <select name="reason">{% for r in reasons %}<option>{{ r }}</option>{% endfor %}</select></label>
+    </div>
+    <button class="primario" type="submit">Dar baixa</button>
+    <button type="button" id="camera" class="nao-imprimir">📷 Ler com a câmera</button>
+    <span class="mutado">A câmera usa o leitor de QR do próprio navegador (Chrome/Android); sem suporte, use leitor USB ou digite o código.</span>
+    <video id="video" style="display:none;max-width:100%;margin-top:.6rem;border-radius:8px" playsinline></video>
+  </form>
+</section>
+
+<section class="cartao">
+  <h2>Produtos e saldos</h2>
+  {% if products %}
+  <table><tr><th>Produto</th><th>Categoria</th><th>Local</th><th>Saldo</th><th>Mínimo</th><th></th></tr>
+  {% for p in products %}
+  <tr><td>{{ p.name }}</td><td>{{ p.category }}</td><td>{{ p.location }}</td>
+  <td><strong>{{ p.balance }}</strong> {{ p.unit }}(s)</td><td>{{ p.min_stock }}</td>
+  <td>{% if p.balance <= p.min_stock %}<span class="status faltou">⚠️ abaixo do mínimo</span>{% endif %}</td></tr>
+  {% endfor %}</table>
+  {% else %}<p>Nenhum produto cadastrado.</p>{% endif %}
+</section>
+
+<section class="cartao">
+  <h2>Lotes com saldo (validade mais próxima primeiro)</h2>
+  {% if lots %}
+  <table><tr><th>Código</th><th>Produto</th><th>Lote</th><th>Validade</th><th>Fornecedor</th><th>Custo unit.</th><th>Saldo</th><th></th></tr>
+  {% for l in lots %}
+  <tr><td><code>{{ l.code }}</code></td><td>{{ l.product.name }}</td><td>{{ l.batch }}</td>
+  <td>{% if l.expiry %}{{ l.expiry.strftime('%d/%m/%Y') }}{% if l.expiry < today %} <span class="status faltou">vencido</span>{% endif %}{% endif %}</td>
+  <td>{{ l.supplier }}</td><td>{{ fmt_money(l.unit_cost_cents) }}</td><td>{{ l.qty_balance }}</td>
+  <td><a href="{{ url_for('stock_label', lot_id=l.id) }}">etiqueta</a></td></tr>
+  {% endfor %}</table>
+  {% else %}<p>Nenhum lote com saldo.</p>{% endif %}
+</section>
+
+{% if user.role in ['admin','financeiro'] %}
+<div class="linha">
+<section class="cartao">
+  <h2>Entrada de produto (gera etiqueta QR)</h2>
+  <form method="post" action="{{ url_for('stock_entry') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Produto
+      <select name="product_id" required>
+        <option value="">— selecione —</option>
+        {% for p in products %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}
+      </select></label>
+    <div class="linha">
+      <label>Quantidade <input name="qty" type="number" min="1" required></label>
+      <label>Lote do fabricante <input name="batch"></label>
+      <label>Validade <input name="expiry" type="date"></label>
+    </div>
+    <div class="linha">
+      <label>Fornecedor <input name="supplier"></label>
+      <label>Custo unitário (R$) <input name="unit_cost" placeholder="12,50" inputmode="decimal"></label>
+    </div>
+    <button class="primario" type="submit">Registrar entrada e gerar etiqueta</button>
+  </form>
+</section>
+<section class="cartao">
+  <h2>Novo produto</h2>
+  <form method="post" action="{{ url_for('product_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Nome <input name="name" required placeholder="Resina composta A2"></label>
+    <div class="linha">
+      <label>Categoria <input name="category" placeholder="Restaurador"></label>
+      <label>Unidade <input name="unit" value="unidade" placeholder="caixa, seringa…"></label>
+      <label>Estoque mínimo <input name="min_stock" type="number" min="0" value="0"></label>
+      <label>Local <input name="location" placeholder="Almoxarifado"></label>
+    </div>
+    <button class="primario" type="submit">Cadastrar produto</button>
+  </form>
+</section>
+</div>
+{% endif %}
+
+<section class="cartao">
+  <h2>Movimentações recentes</h2>
+  {% if movements %}
+  <table><tr><th>Quando</th><th>Tipo</th><th>Produto</th><th>Código</th><th>Qtd</th><th>Motivo</th><th>Usuário</th></tr>
+  {% for m in movements %}
+  <tr><td>{{ m.created_at.strftime('%d/%m %H:%M') }}</td><td>{{ m.kind }}</td>
+  <td>{{ m.lot.product.name }}</td><td><code>{{ m.lot.code }}</code></td>
+  <td>{{ m.qty }}</td><td>{{ m.reason }}</td><td>{{ m.user.name if m.user else '' }}</td></tr>
+  {% endfor %}</table>
+  {% else %}<p>Sem movimentações.</p>{% endif %}
+</section>
+
+<script>
+(function(){
+  var btn=document.getElementById('camera'), video=document.getElementById('video'),
+      input=document.getElementById('codigo');
+  if(!('BarcodeDetector' in window) || !navigator.mediaDevices){
+    btn.disabled=true; btn.textContent='📷 Câmera não suportada neste navegador';
+    return;
+  }
+  btn.onclick=async function(){
+    try{
+      var stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+      video.srcObject=stream; video.style.display='block'; await video.play();
+      var detector=new BarcodeDetector({formats:['qr_code']});
+      var timer=setInterval(async function(){
+        try{
+          var codes=await detector.detect(video);
+          if(codes.length){
+            input.value=codes[0].rawValue;
+            clearInterval(timer);
+            stream.getTracks().forEach(function(t){t.stop();});
+            video.style.display='none';
+            input.focus();
+          }
+        }catch(e){}
+      },300);
+    }catch(e){ alert('Não foi possível abrir a câmera: '+e.message); }
+  };
+})();
+</script>
+{% endblock %}

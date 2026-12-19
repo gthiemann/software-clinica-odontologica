@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Financeiro — recebimentos</h1>
+<form class="busca" method="get">
+  <input type="month" name="mes" value="{{ month }}">
+  <button type="submit">Ver mês</button>
+</form>
+<div class="grade-cards">
+  <div class="cartao numero"><span>{{ fmt_money(total) }}</span>total recebido no mês</div>
+  {% for method, value in by_method.items() %}
+  <div class="cartao numero"><span>{{ fmt_money(value) }}</span>{{ method }}</div>
+  {% endfor %}
+</div>
+<section class="cartao">
+  <h2>Registrar recebimento</h2>
+  <form method="post" action="{{ url_for('payment_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Paciente
+        <select name="patient_id" required>
+          <option value="">— selecione —</option>
+          {% for p in patients %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}
+        </select></label>
+      <label>Orçamento (opcional)
+        <select name="budget_id">
+          <option value="">— sem orçamento —</option>
+          {% for b in budgets %}<option value="{{ b.id }}">#{{ b.id }} {{ b.patient.name }} — {{ fmt_money(b.total_cents) }} ({{ b.status }})</option>{% endfor %}
+        </select></label>
+      <label>Valor (R$) <input name="amount" required placeholder="250,00" inputmode="decimal"></label>
+    </div>
+    <div class="linha">
+      <label>Forma
+        <select name="method">{% for m in methods %}<option>{{ m }}</option>{% endfor %}</select></label>
+      <label>Data <input name="paid_at" type="date" value="{{ today.isoformat() }}"></label>
+      <label>Observações <input name="notes"></label>
+    </div>
+    <button class="primario" type="submit">Registrar</button>
+  </form>
+</section>
+<section class="cartao">
+{% if payments %}
+<table><tr><th>Data</th><th>Paciente</th><th>Orçamento</th><th>Forma</th><th>Valor</th><th>Obs.</th></tr>
+{% for p in payments %}
+<tr><td>{{ p.paid_at.strftime('%d/%m/%Y') }}</td>
+<td><a href="{{ url_for('patient_detail', pid=p.patient_id) }}">{{ p.patient.name }}</a></td>
+<td>{% if p.budget_id %}<a href="{{ url_for('budget_detail', bid=p.budget_id) }}">#{{ p.budget_id }}</a>{% endif %}</td>
+<td>{{ p.method }}</td><td>{{ fmt_money(p.amount_cents) }}</td><td>{{ p.notes }}</td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhum recebimento neste mês.</p>{% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Usuários e perfis</h1>
+<section class="cartao">
+  <h2>Novo usuário</h2>
+  <form method="post">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Nome <input name="name" required placeholder="Dra. Ana Souza"></label>
+      <label>Login <input name="username" required placeholder="ana.souza"></label>
+      <label>Perfil
+        <select name="role">
+          {% for key, label in roles.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}
+        </select></label>
+      <label>Senha inicial (mín. 8) <input name="password" type="password" required minlength="8"></label>
+    </div>
+    <button class="primario" type="submit">Criar usuário</button>
+    <span class="mutado">Dentistas cadastrados aqui aparecem na agenda.</span>
+  </form>
+</section>
+<section class="cartao">
+<table><tr><th>Nome</th><th>Login</th><th>Perfil</th><th>Status</th><th></th></tr>
+{% for u in users %}
+<tr><td>{{ u.name }}</td><td>{{ u.username }}</td><td>{{ roles[u.role] }}</td>
+<td>{{ 'ativo' if u.active else 'inativo' }}</td>
+<td><form class="inline" method="post" action="{{ url_for('user_toggle', uid=u.id) }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">{{ 'Inativar' if u.active else 'Reativar' }}</button></form></td></tr>
+{% endfor %}</table>
+</section>
+{% endblock %}

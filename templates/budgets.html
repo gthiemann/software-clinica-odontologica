@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Orçamentos</h1>
+<section class="cartao">
+  <h2>Novo orçamento</h2>
+  <form method="post" action="{{ url_for('budget_new') }}" id="form-orcamento">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Paciente
+      <select name="patient_id" required>
+        <option value="">— selecione —</option>
+        {% for p in patients %}<option value="{{ p.id }}">{{ p.name }}{% if p.payer_type=='convenio' %} ({{ p.insurer }}){% endif %}</option>{% endfor %}
+      </select></label>
+    <table id="itens">
+      <tr><th>Procedimento</th><th>Dente/face</th><th>Qtd</th><th>Valor unit. (R$)</th></tr>
+      <tr class="item">
+        <td><input name="description" placeholder="Restauração resina"></td>
+        <td><input name="tooth" placeholder="36"></td>
+        <td><input name="qty" type="number" value="1" min="1"></td>
+        <td><input name="unit_value" placeholder="250,00" inputmode="decimal"></td>
+      </tr>
+    </table>
+    <button type="button" id="add-item">+ adicionar item</button>
+    <label>Observações <input name="notes" placeholder="Forma de pagamento proposta, validade…"></label>
+    <button class="primario" type="submit">Criar orçamento</button>
+  </form>
+</section>
+<section class="cartao">
+{% if budgets %}
+<table><tr><th>Data</th><th>Paciente</th><th>Status</th><th>Total</th><th></th></tr>
+{% for b in budgets %}
+<tr><td>{{ b.created_at.strftime('%d/%m/%Y') }}</td>
+<td><a href="{{ url_for('patient_detail', pid=b.patient_id) }}">{{ b.patient.name }}</a></td>
+<td><span class="status {{ b.status }}">{{ b.status }}</span></td>
+<td>{{ fmt_money(b.total_cents) }}</td>
+<td><a href="{{ url_for('budget_detail', bid=b.id) }}">abrir</a></td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhum orçamento ainda.</p>{% endif %}
+</section>
+<script>
+document.getElementById('add-item').onclick=function(){
+  var t=document.getElementById('itens');
+  var r=t.querySelector('.item').cloneNode(true);
+  r.querySelectorAll('input').forEach(function(i){i.value=i.name==='qty'?'1':'';});
+  t.appendChild(r);
+};
+</script>
+{% endblock %}

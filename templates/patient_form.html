@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ title }}</h1>
+<form class="cartao" method="post">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <div class="linha">
+    <label>Nome completo* <input name="name" required value="{{ p.name or '' }}"></label>
+    <label>CPF <input name="cpf" value="{{ p.cpf or '' }}" inputmode="numeric"></label>
+    <label>Nascimento <input name="birth_date" type="date" value="{{ p.birth_date.isoformat() if p.birth_date else '' }}"></label>
+  </div>
+  <div class="linha">
+    <label>Telefone/WhatsApp <input name="phone" value="{{ p.phone or '' }}" placeholder="(41) 99999-9999"></label>
+    <label>E-mail <input name="email" type="email" value="{{ p.email or '' }}"></label>
+    <label>Endereço <input name="address" value="{{ p.address or '' }}"></label>
+  </div>
+  <div class="linha">
+    <label>Tipo
+      <select name="payer_type">
+        <option value="particular" {% if p.payer_type!='convenio' %}selected{% endif %}>Particular</option>
+        <option value="convenio" {% if p.payer_type=='convenio' %}selected{% endif %}>Convênio</option>
+      </select></label>
+    <label>Convênio <input name="insurer" value="{{ p.insurer or '' }}"></label>
+    <label>Nº carteirinha <input name="insurer_card" value="{{ p.insurer_card or '' }}"></label>
+  </div>
+  <label>Alertas clínicos (alergias, gestante, anticoagulante…)
+    <input name="alerts" value="{{ p.alerts or '' }}"></label>
+  <label><input type="checkbox" name="consent_contact" value="1" style="width:auto"
+    {% if p.consent_contact %}checked{% endif %}>
+    Paciente consentiu contato por WhatsApp/telefone (confirmação, lembretes, retorno)</label>
+  <button class="primario" type="submit">Salvar</button>
+</form>
+{% endblock %}

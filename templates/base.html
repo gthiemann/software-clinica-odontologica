@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{{ clinic }}{% endblock %}</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+{% if user %}
+<header class="topo">
+  <a class="marca" href="{{ url_for('dashboard') }}">🦷 {{ clinic }}</a>
+  <nav>
+    <a href="{{ url_for('dashboard') }}">Início</a>
+    <a href="{{ url_for('agenda') }}">Agenda</a>
+    <a href="{{ url_for('patients') }}">Pacientes</a>
+    <a href="{{ url_for('budgets') }}">Orçamentos</a>
+    {% if user.role in ['admin','financeiro'] %}<a href="{{ url_for('finance') }}">Financeiro</a>{% endif %}
+    <a href="{{ url_for('stock') }}">Estoque</a>
+    {% if user.role == 'admin' %}<a href="{{ url_for('users') }}">Usuários</a>{% endif %}
+  </nav>
+  <form method="post" action="{{ url_for('logout') }}" class="sair">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <span>{{ user.name }} ({{ roles[user.role] }})</span>
+    <button type="submit">Sair</button>
+  </form>
+</header>
+{% endif %}
+<main class="container">
+  {% for cat, msg in get_flashed_messages(with_categories=true) %}
+    <div class="alerta {{ cat }}">{{ msg }}</div>
+  {% endfor %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Pacientes <a class="botao" href="{{ url_for('patient_new') }}">+ novo paciente</a></h1>
+<form class="busca" method="get">
+  <input name="q" value="{{ q }}" placeholder="Buscar por nome, telefone ou CPF">
+  <button type="submit">Buscar</button>
+</form>
+<section class="cartao">
+{% if patients %}
+<table><tr><th>Nome</th><th>Telefone/WhatsApp</th><th>Tipo</th><th>Convênio</th><th></th></tr>
+{% for p in patients %}
+<tr><td><a href="{{ url_for('patient_detail', pid=p.id) }}">{{ p.name }}</a>{% if p.alerts %} ⚠️{% endif %}</td>
+<td>{{ p.phone }}</td><td>{{ 'Convênio' if p.payer_type=='convenio' else 'Particular' }}</td>
+<td>{{ p.insurer }}</td>
+<td>{% if p.phone %}<a target="_blank" rel="noopener" href="https://wa.me/55{{ p.phone|replace(' ','')|replace('(','')|replace(')','')|replace('-','') }}">WhatsApp</a>{% endif %}</td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhum paciente encontrado.</p>{% endif %}
+</section>
+{% endblock %}

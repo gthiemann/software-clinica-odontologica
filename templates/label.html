@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block content %}
+<h1 class="nao-imprimir">Etiqueta do lote</h1>
+<div class="cartao" style="max-width:420px;text-align:center">
+  <div>{{ qr_svg|safe }}</div>
+  <p style="margin:.4rem 0"><strong>{{ lot.product.name }}</strong><br>
+  <code>{{ lot.code }}</code><br>
+  {% if lot.batch %}Lote {{ lot.batch }} · {% endif %}
+  {% if lot.expiry %}Validade {{ lot.expiry.strftime('%d/%m/%Y') }}<br>{% endif %}
+  Entrada {{ lot.received_at.strftime('%d/%m/%Y') }} · {{ lot.qty_in }} {{ lot.product.unit }}(s)
+  {% if lot.supplier %}<br>{{ lot.supplier }}{% endif %}</p>
+</div>
+<p class="nao-imprimir">
+  <button class="primario" onclick="window.print()">🖨️ Imprimir etiqueta</button>
+  <a class="botao" href="{{ url_for('stock') }}">Voltar ao estoque</a>
+</p>
+<p class="mutado nao-imprimir">O QR aponta para a tela de baixa já com o código preenchido:
+<code>{{ qr_content }}</code>. Cole a etiqueta na caixa/produto.</p>
+{% endblock %}

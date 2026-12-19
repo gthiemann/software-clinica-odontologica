@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Agenda — {{ day.strftime('%d/%m/%Y') }}</h1>
+<p>
+  <a class="botao" href="{{ url_for('agenda', dia=prev_day.isoformat()) }}">← dia anterior</a>
+  <a class="botao" href="{{ url_for('agenda') }}">hoje</a>
+  <a class="botao" href="{{ url_for('agenda', dia=next_day.isoformat()) }}">próximo dia →</a>
+</p>
+<section class="cartao">
+{% if appts %}
+<table><tr><th>Hora</th><th>Paciente</th><th>Dentista</th><th>Procedimento</th><th>Status</th><th></th></tr>
+{% for a in appts %}
+<tr><td>{{ a.starts_at.strftime('%H:%M') }}–{{ a.ends_at.strftime('%H:%M') }}</td>
+<td><a href="{{ url_for('patient_detail', pid=a.patient_id) }}">{{ a.patient.name }}</a>{% if a.patient.alerts %} ⚠️{% endif %}
+{% if a.patient.payer_type=='convenio' %}<br><span class="mutado">{{ a.patient.insurer }}</span>{% endif %}</td>
+<td>{{ a.dentist.name }}</td><td>{{ a.procedure }}</td>
+<td><span class="status {{ a.status }}">{{ a.status }}</span></td>
+<td>
+  <form class="inline" method="post" action="{{ url_for('appointment_status', aid=a.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <select name="status">
+      {% for s in statuses %}<option value="{{ s }}" {% if s==a.status %}selected{% endif %}>{{ s }}</option>{% endfor %}
+    </select>
+    <button type="submit">OK</button>
+  </form>
+</td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhum agendamento neste dia.</p>{% endif %}
+</section>
+
+<section class="cartao">
+  <h2>Novo agendamento</h2>
+  <form method="post" action="{{ url_for('appointment_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Paciente
+        <select name="patient_id" required>
+          <option value="">— selecione —</option>
+          {% for p in patients %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}
+        </select></label>
+      <label>Dentista
+        <select name="dentist_id" required>
+          {% for d in dentists %}<option value="{{ d.id }}">{{ d.name }}</option>{% endfor %}
+        </select></label>
+      <label>Data e hora <input name="starts_at" type="datetime-local" required
+        value="{{ day.isoformat() }}T09:00"></label>
+      <label>Duração (min) <input name="duration_min" type="number" value="30" min="5" max="480"></label>
+    </div>
+    <div class="linha">
+      <label>Procedimento <input name="procedure" placeholder="Avaliação, limpeza…"></label>
+      <label>Observações <input name="notes"></label>
+    </div>
+    <label><input type="checkbox" name="force" value="1" style="width:auto"> Encaixe (permitir conflito de horário)</label>
+    <button class="primario" type="submit">Agendar</button>
+    <span class="mutado">Paciente novo? <a href="{{ url_for('patient_new') }}">Cadastre primeiro</a>.</span>
+  </form>
+</section>
+{% endblock %}
