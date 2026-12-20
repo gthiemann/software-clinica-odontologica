@@ -10,9 +10,9 @@ import json
 import os
 import re
 import secrets
-import time
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
+from zoneinfo import ZoneInfo
 
 import segno
 from flask import (Flask, abort, flash, g, redirect, render_template, request,
@@ -48,7 +48,19 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(20), default="recepcao")
     password_hash: Mapped[str] = mapped_column(String(255))
     active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Incrementado a cada troca de senha: sessões antigas (outros
+    # navegadores/dispositivos) deixam de valer na próxima requisição.
+    session_version: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+
+
+class LoginAttempt(Base):
+    """Tentativa de login malsucedida, gravada no banco para o limite
+    valer entre workers do gunicorn e sobreviver a restart."""
+    __tablename__ = "login_attempts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(60), index=True)
+    attempted_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None), index=True)
 
 
 class Patient(Base):
@@ -328,6 +340,22 @@ def fmt_money(cents):
     return f"R$ {cents // 100:,}".replace(",", ".") + f",{abs(cents) % 100:02d}"
 
 
+LOCAL_TZ = ZoneInfo("America/Sao_Paulo")
+
+
+def fmt_localtime(value, fmt="%d/%m/%Y %H:%M"):
+    """Exibe timestamp gravado em UTC (naive) na hora de São Paulo.
+
+    Só para campos de registro (created_at, consent_at, mensagens etc.).
+    Horários já locais, como Appointment.starts_at, NÃO passam por aqui.
+    """
+    if not value:
+        return ""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(LOCAL_TZ).strftime(fmt)
+
+
 def _ensure_columns(engine):
     """Migração leve e idempotente para banco já em uso (sem Alembic).
 
@@ -336,6 +364,9 @@ def _ensure_columns(engine):
     atualizar (ver README).
     """
     wanted = {
+        "users": {
+            "session_version": "INTEGER DEFAULT 0",
+        },
         "appointments": {
             "confirmation_sent_at": "TIMESTAMP",
             "confirmation_channel": "VARCHAR(20) DEFAULT ''",
@@ -399,7 +430,7 @@ def create_app(db_url=None):
     # conexões do mestre para nenhum worker herdar um socket compartilhado.
     engine.dispose()
 
-    login_attempts = {}
+    app.jinja_env.filters["localtime"] = fmt_localtime
 
     @app.teardown_appcontext
     def remove_session(_exc=None):
@@ -408,7 +439,9 @@ def create_app(db_url=None):
     @app.before_request
     def load_user_and_csrf():
         g.user = db.get(User, session["uid"]) if session.get("uid") else None
-        if g.user and not g.user.active:
+        if g.user and (not g.user.active or
+                       session.get("sv", 0) != (g.user.session_version or 0)):
+            # usuário inativado ou senha trocada em outra sessão
             session.clear()
             g.user = None
         if "csrf" not in session:
@@ -451,10 +484,16 @@ def create_app(db_url=None):
     def login():
         if request.method == "POST":
             username = request.form.get("username", "").strip().lower()
-            now = time.time()
-            tries = [t for t in login_attempts.get(username, [])
-                     if now - t < 600]
-            if len(tries) >= 8:
+            # Limite no banco: vale entre workers e sobrevive a restart.
+            # Mesma janela/limite de antes: 8 falhas em 10 minutos.
+            cutoff = _now() - timedelta(seconds=600)
+            db.query(LoginAttempt).filter(
+                LoginAttempt.attempted_at < cutoff).delete(
+                    synchronize_session=False)
+            db.commit()
+            tries = db.scalar(select(func.count(LoginAttempt.id)).where(
+                LoginAttempt.username == username)) or 0
+            if tries >= 8:
                 flash("Muitas tentativas. Aguarde alguns minutos.", "erro")
                 return render_template("login.html"), 429
             user = db.scalar(select(User).where(
@@ -463,13 +502,17 @@ def create_app(db_url=None):
                     user.password_hash, request.form.get("password", "")):
                 session.clear()
                 session["uid"] = user.id
+                session["sv"] = user.session_version or 0
                 session["csrf"] = secrets.token_urlsafe(32)
                 session.permanent = True
-                login_attempts.pop(username, None)
+                db.query(LoginAttempt).filter(
+                    LoginAttempt.username == username).delete(
+                        synchronize_session=False)
+                db.commit()
                 return redirect(local_path(request.args.get("next"))
                                 or url_for("dashboard"))
-            tries.append(now)
-            login_attempts[username] = tries
+            db.add(LoginAttempt(username=username))
+            db.commit()
             flash("Usuário ou senha inválidos.", "erro")
         return render_template("login.html")
 
@@ -478,6 +521,35 @@ def create_app(db_url=None):
     def logout():
         session.clear()
         return redirect(url_for("login"))
+
+    @app.route("/minha-senha", methods=["GET", "POST"])
+    @login_required()
+    def change_password():
+        if request.method == "POST":
+            current = request.form.get("current_password", "")
+            new = request.form.get("new_password", "")
+            confirm = request.form.get("confirm_password", "")
+            if not check_password_hash(g.user.password_hash, current):
+                flash("Senha atual incorreta.", "erro")
+            elif len(new) < 10:
+                flash("A nova senha precisa de pelo menos 10 caracteres.",
+                      "erro")
+            elif new != confirm:
+                flash("A confirmação não confere com a nova senha.", "erro")
+            elif new == current:
+                flash("A nova senha precisa ser diferente da atual.", "erro")
+            else:
+                g.user.password_hash = generate_password_hash(new)
+                # Invalida as outras sessões; esta continua válida.
+                g.user.session_version = (g.user.session_version or 0) + 1
+                audit("trocar própria senha", "user", g.user.id)
+                db.commit()
+                session["sv"] = g.user.session_version
+                session["csrf"] = secrets.token_urlsafe(32)
+                flash("Senha alterada. Outras sessões foram encerradas.",
+                      "ok")
+                return redirect(url_for("dashboard"))
+        return render_template("change_password.html")
 
     @app.route("/usuarios", methods=["GET", "POST"])
     @login_required("admin")
@@ -608,17 +680,26 @@ def create_app(db_url=None):
     @app.route("/pacientes/<int:pid>")
     @login_required()
     def patient_detail(pid):
+        # Cadastro/orçamentos/consultas. O prontuário (anamnese e
+        # evoluções) fica em rota própria, só dentista/admin (LGPD).
         p = db.get(Patient, pid) or abort(404)
-        audit("visualizar prontuário", "patient", p.id)
-        db.commit()
         return render_template(
             "patient_detail.html", p=p,
             appointments=sorted(p.appointments, key=lambda a: a.starts_at,
                                 reverse=True)[:10],
-            evolutions=sorted(p.evolutions, key=lambda e: e.created_at,
-                              reverse=True),
             budgets=sorted(p.budgets, key=lambda b: b.created_at, reverse=True),
             payments=sorted(p.payments, key=lambda x: x.paid_at, reverse=True))
+
+    @app.route("/pacientes/<int:pid>/prontuario")
+    @login_required("admin", "dentista")
+    def patient_record(pid):
+        p = db.get(Patient, pid) or abort(404)
+        audit("visualizar prontuário", "patient", p.id)
+        db.commit()
+        return render_template(
+            "patient_record.html", p=p,
+            evolutions=sorted(p.evolutions, key=lambda e: e.created_at,
+                              reverse=True))
 
     @app.route("/pacientes/<int:pid>/editar", methods=["GET", "POST"])
     @login_required("admin", "recepcao")
@@ -644,7 +725,7 @@ def create_app(db_url=None):
         audit("atualizar anamnese", "patient", p.id)
         db.commit()
         flash("Anamnese salva.", "ok")
-        return redirect(url_for("patient_detail", pid=p.id) + "#prontuario")
+        return redirect(url_for("patient_record", pid=p.id))
 
     @app.post("/pacientes/<int:pid>/evolucao")
     @login_required("admin", "dentista")
@@ -663,7 +744,7 @@ def create_app(db_url=None):
             audit("criar evolução", "evolution", ev.id)
             db.commit()
             flash("Evolução registrada.", "ok")
-        return redirect(url_for("patient_detail", pid=p.id) + "#prontuario")
+        return redirect(url_for("patient_record", pid=p.id))
 
     # ---------------- agenda ----------------
     @app.route("/agenda")

@@ -28,7 +28,7 @@
 {% if budgets %}
 <table><tr><th>Data</th><th>Paciente</th><th>Status</th><th>Total</th><th></th></tr>
 {% for b in budgets %}
-<tr><td>{{ b.created_at.strftime('%d/%m/%Y') }}</td>
+<tr><td>{{ b.created_at|localtime('%d/%m/%Y') }}</td>
 <td><a href="{{ url_for('patient_detail', pid=b.patient_id) }}">{{ b.patient.name }}</a></td>
 <td><span class="status {{ b.status }}">{{ b.status }}</span></td>
 <td>{{ fmt_money(b.total_cents) }}</td>

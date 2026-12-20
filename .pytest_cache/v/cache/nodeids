@@ -1,0 +1,18 @@
+[
+  "tests/test_app.py::test_fluxo_completo",
+  "tests/test_app.py::test_permissoes_e_csrf",
+  "tests/test_app.py::test_redirecionamento_so_interno",
+  "tests/test_incremento3.py::test_horario_utc_exibido_em_sao_paulo",
+  "tests/test_incremento3.py::test_limite_de_login_persiste_entre_instancias",
+  "tests/test_incremento3.py::test_prontuario_so_dentista_e_admin",
+  "tests/test_incremento3.py::test_troca_da_propria_senha",
+  "tests/test_whatsapp.py::test_botao_de_outro_telefone_nao_cancela",
+  "tests/test_whatsapp.py::test_cancelamento_gera_demanda",
+  "tests/test_whatsapp.py::test_confirmacao_atualiza_agenda",
+  "tests/test_whatsapp.py::test_conversao_oportunidade_e_agendamento",
+  "tests/test_whatsapp.py::test_mensagem_cria_conversa_demanda_e_oportunidade",
+  "tests/test_whatsapp.py::test_unidades_telefone_e_intencoes",
+  "tests/test_whatsapp.py::test_urgencia_prioriza_humano_e_opt_out",
+  "tests/test_whatsapp.py::test_webhook_sem_app_secret_recusa_tudo",
+  "tests/test_whatsapp.py::test_webhook_verificacao_e_assinatura"
+]

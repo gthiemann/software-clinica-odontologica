@@ -28,7 +28,7 @@
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <button type="submit" title="Enviar confirmação pelo WhatsApp">WhatsApp ✓?</button>
   </form>
-  {% if a.confirmation_sent_at %}<br><span class="mutado">confirmação enviada {{ a.confirmation_sent_at.strftime('%d/%m %H:%M') }}</span>{% endif %}
+  {% if a.confirmation_sent_at %}<br><span class="mutado">confirmação enviada {{ a.confirmation_sent_at|localtime('%d/%m %H:%M') }}</span>{% endif %}
   {% endif %}
 </td></tr>
 {% endfor %}</table>

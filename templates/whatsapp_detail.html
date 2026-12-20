@@ -16,7 +16,7 @@
   <div class="bolha {{ m.direction }}">
     <div>{{ m.body }}</div>
     <div class="mutado">{{ 'Paciente' if m.direction=='in' else (m.sender.name if m.sender else 'Automação') }}
-      · {{ m.created_at.strftime('%d/%m %H:%M') }} · {{ m.status }}
+      · {{ m.created_at|localtime('%d/%m %H:%M') }} · {{ m.status }}
       {% if m.intent %}· {{ m.intent }}{% endif %}</div>
   </div>
   {% else %}<p>Sem mensagens.</p>{% endfor %}
@@ -75,7 +75,7 @@
     <button class="primario" type="submit">Salvar triagem</button>
   </form>
   {% if conv.demands %}
-  <p class="mutado">Histórico: {% for d in conv.demands %}{{ category_labels[d.category] }}/{{ d.status.replace('_',' ') }} ({{ d.created_at.strftime('%d/%m') }}){% if not loop.last %} · {% endif %}{% endfor %}</p>
+  <p class="mutado">Histórico: {% for d in conv.demands %}{{ category_labels[d.category] }}/{{ d.status.replace('_',' ') }} ({{ d.created_at|localtime('%d/%m') }}){% if not loop.last %} · {% endif %}{% endfor %}</p>
   {% endif %}
 </section>
 

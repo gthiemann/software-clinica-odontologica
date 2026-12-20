@@ -10,45 +10,14 @@
     {% if p.phone %}📱 {{ p.phone }}{% endif %}
     {% if p.email %}· {{ p.email }}{% endif %}
     {% if p.address %}· {{ p.address }}{% endif %}<br>
-    <span class="mutado">Consentimento de contato: {{ 'sim' if p.consent_contact else 'não' }}</span>
+    <span class="mutado">Consentimento de contato: {{ 'sim' if p.consent_contact else 'não' }}{% if p.consent_at %} em {{ p.consent_at|localtime }}{% endif %}</span>
   </p>
   {% if p.alerts %}<div class="alerta erro">⚠️ {{ p.alerts }}</div>{% endif %}
   {% if user.role in ['admin','recepcao'] %}
   <a class="botao" href="{{ url_for('patient_edit', pid=p.id) }}">Editar cadastro</a>{% endif %}
+  {% if user.role in ['admin','dentista'] %}<a class="botao" href="{{ url_for('patient_record', pid=p.id) }}">Prontuário</a>{% endif %}
   <a class="botao" href="{{ url_for('agenda') }}">Agendar</a>
   <a class="botao" href="{{ url_for('budgets') }}">Novo orçamento</a>
-</section>
-
-<section class="cartao" id="prontuario">
-  <h2>Prontuário</h2>
-  <h3>Anamnese{% if p.anamnesis_updated_at %} <span class="mutado">(atualizada em {{ p.anamnesis_updated_at.strftime('%d/%m/%Y') }})</span>{% endif %}</h3>
-  {% if user.role in ['admin','dentista'] %}
-  <form method="post" action="{{ url_for('patient_anamnesis', pid=p.id) }}">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <textarea name="anamnesis" placeholder="Doenças, medicamentos, alergias, hábitos, gestação, experiências anteriores…">{{ p.anamnesis }}</textarea>
-    <button class="primario" type="submit">Salvar anamnese</button>
-  </form>
-  <h3>Nova evolução</h3>
-  <form method="post" action="{{ url_for('evolution_new', pid=p.id) }}">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <div class="linha">
-      <label>Dente/face (FDI) <input name="tooth" placeholder="36 oclusal"></label>
-      <label>Procedimento <input name="procedure" placeholder="Restauração resina"></label>
-    </div>
-    <label>Evolução <textarea name="notes" placeholder="O que foi feito, materiais, orientações…"></textarea></label>
-    <button class="primario" type="submit">Registrar evolução</button>
-  </form>
-  {% else %}
-  <p>{{ p.anamnesis or 'Anamnese ainda não registrada.' }}</p>
-  {% endif %}
-  <h3>Evoluções</h3>
-  {% if evolutions %}
-  <table><tr><th>Data</th><th>Dentista</th><th>Dente</th><th>Procedimento</th><th>Evolução</th></tr>
-  {% for e in evolutions %}
-  <tr><td>{{ e.created_at.strftime('%d/%m/%Y %H:%M') }}</td><td>{{ e.dentist.name }}</td>
-  <td>{{ e.tooth }}</td><td>{{ e.procedure }}</td><td>{{ e.notes }}</td></tr>
-  {% endfor %}</table>
-  {% else %}<p>Nenhuma evolução registrada.</p>{% endif %}
 </section>
 
 <section class="cartao">
@@ -56,7 +25,7 @@
   {% if budgets %}
   <table><tr><th>Data</th><th>Status</th><th>Total</th><th></th></tr>
   {% for b in budgets %}
-  <tr><td>{{ b.created_at.strftime('%d/%m/%Y') }}</td>
+  <tr><td>{{ b.created_at|localtime('%d/%m/%Y') }}</td>
   <td><span class="status {{ b.status }}">{{ b.status }}</span></td>
   <td>{{ fmt_money(b.total_cents) }}</td>
   <td><a href="{{ url_for('budget_detail', bid=b.id) }}">abrir</a></td></tr>

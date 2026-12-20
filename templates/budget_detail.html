@@ -2,7 +2,7 @@
 {% block content %}
 <h1>Orçamento #{{ b.id }} — {{ b.patient.name }}</h1>
 <section class="cartao">
-  <p>Criado em {{ b.created_at.strftime('%d/%m/%Y') }} ·
+  <p>Criado em {{ b.created_at|localtime('%d/%m/%Y') }} ·
   <span class="status {{ b.status }}">{{ b.status }}</span>
   {% if b.notes %}· {{ b.notes }}{% endif %}</p>
   <table><tr><th>Procedimento</th><th>Dente/face</th><th>Qtd</th><th>Unit.</th><th>Subtotal</th></tr>

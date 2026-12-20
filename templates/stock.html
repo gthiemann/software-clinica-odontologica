@@ -90,7 +90,7 @@
   {% if movements %}
   <table><tr><th>Quando</th><th>Tipo</th><th>Produto</th><th>Código</th><th>Qtd</th><th>Motivo</th><th>Usuário</th></tr>
   {% for m in movements %}
-  <tr><td>{{ m.created_at.strftime('%d/%m %H:%M') }}</td><td>{{ m.kind }}</td>
+  <tr><td>{{ m.created_at|localtime('%d/%m %H:%M') }}</td><td>{{ m.kind }}</td>
   <td>{{ m.lot.product.name }}</td><td><code>{{ m.lot.code }}</code></td>
   <td>{{ m.qty }}</td><td>{{ m.reason }}</td><td>{{ m.user.name if m.user else '' }}</td></tr>
   {% endfor %}</table>

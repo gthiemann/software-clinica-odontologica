@@ -34,7 +34,7 @@ Mensagens são registradas, mas nada é enviado de verdade.</div>
     <br><span class="mutado">{{ c.phone }}{% if c.patient %} · paciente{% endif %}
     {% if c.opt_out %} · opt-out{% endif %}{% if c.automation_paused %} · humano no comando{% endif %}</span></td>
   <td>{% if c.messages %}{{ c.messages[-1].body[:90] }}{% if c.messages[-1].body|length > 90 %}…{% endif %}
-      <br><span class="mutado">{{ c.messages[-1].created_at.strftime('%d/%m %H:%M') }}</span>{% endif %}</td>
+      <br><span class="mutado">{{ c.messages[-1].created_at|localtime('%d/%m %H:%M') }}</span>{% endif %}</td>
   <td>{% if d %}{{ category_labels[d.category] }}{% else %}—{% endif %}</td>
   <td>{% if d %}<span class="status {{ 'cancelado' if d.priority=='urgente' else 'confirmado' if d.priority=='normal' else '' }}">{{ d.priority }}</span>{% endif %}</td>
   <td>{% if d %}{{ d.status.replace('_',' ') }}{% else %}sem demanda aberta{% endif %}</td>

@@ -16,6 +16,19 @@ opt-out) com guardrails — sem diagnóstico, preço fechado só com
 avaliação, urgência chama humano. Sem credenciais Meta, o envio é
 simulado e registrado; nada sai de verdade.
 
+Incremento 3 — correções/recomendações pós-implantação: timestamps
+gravados em UTC (criação, consentimento, mensagens, movimentações)
+são exibidos em America/Sao_Paulo pelo filtro `localtime` (horários
+da agenda, já locais, não são deslocados); prontuário (anamnese e
+evoluções) em rota própria `/pacientes/<id>/prontuario`, restrito a
+dentista e admin — recepção e financeiro recebem 403 e não veem o
+atalho, mas mantêm cadastro/agenda e financeiro/orçamentos; cada
+usuário troca a própria senha em "Minha senha" (senha atual
+obrigatória, mínimo de 10 caracteres, outras sessões encerradas via
+`users.session_version`, troca registrada em auditoria); limite de
+tentativas de login (8 falhas em 10 min) gravado na tabela
+`login_attempts`, valendo entre workers e após restart.
+
 **Stack:** Python 3.12 + Flask + SQLAlchemy, PostgreSQL em produção
 (Docker Compose), SQLite para teste local, QR gerado com `segno`
 (SVG, sem CDN), interface server-side em pt-BR responsiva.
@@ -111,7 +124,7 @@ cd ~/clinica   # ou /opt/clinica, conforme a instalação
 docker compose exec -T db pg_dump -U clinica clinica | gzip > backups/clinica-$(date +%F-%H%M).sql.gz
 # 2) código novo
 git pull
-# 3) variáveis novas do WhatsApp no .env (ver .env.example)
+# 3) variáveis novas no .env, se houver (ver .env.example)
 nano .env
 # 4) subir — as tabelas/colunas novas são criadas sozinhas na subida,
 #    sem apagar dados (migração leve idempotente)
@@ -243,12 +256,12 @@ gunzip -c backups/clinica-AAAA-MM-DD.sql.gz | \
 ## Perfis
 
 - **admin**: tudo, inclusive usuários
-- **recepção**: pacientes, agenda, orçamentos, baixa de estoque
-  (não vê financeiro nem edita prontuário)
+- **recepção**: pacientes (cadastro), agenda, orçamentos, baixa de
+  estoque (não vê financeiro nem prontuário)
 - **dentista**: agenda, pacientes, prontuário/evolução, orçamentos,
   baixa de estoque
 - **financeiro**: financeiro, estoque completo (produto/entrada),
-  orçamentos
+  orçamentos (não vê prontuário)
 
 Dentistas são usuários com perfil `dentista` (criados em Usuários);
 são eles que aparecem na agenda.
