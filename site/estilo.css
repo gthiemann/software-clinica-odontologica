@@ -1,0 +1,139 @@
+/* Loddi Odontologia & Saúde — site institucional.
+   Cores tiradas da logo do Instagram: floresta (fundo da logo), folha e folha escura (as folhas),
+   grafite (o nome "Loddi"). Fontes do sistema: nada carregado de fora (sem rastreio, mais leve). */
+:root {
+  --floresta: #052011;
+  --floresta-2: #0B2E1A;
+  --folha: #57BA4E;
+  --folha-escura: #017E46;
+  --grafite: #6C7070;
+  --nevoa: #B9C6BE;
+  --papel: #F5F8F4;
+  --tinta: #13261A;
+  --linha: #D5E2D8;
+  --titulo: "Century Gothic", Futura, "Avenir Next", "URW Gothic", "Segoe UI", system-ui, sans-serif;
+  --texto: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--papel);
+  color: var(--tinta);
+  font: 400 1.0625rem/1.6 var(--texto);
+}
+img { max-width: 100%; height: auto; display: block; }
+a { color: var(--folha-escura); text-underline-offset: .18em; }
+a:focus-visible, .botao:focus-visible {
+  outline: 3px solid var(--folha);
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+
+.pular {
+  position: absolute; left: 1rem; top: -4rem;
+  background: var(--folha); color: var(--floresta); padding: .6rem 1rem; border-radius: 8px; z-index: 10;
+}
+.pular:focus { top: 1rem; }
+
+/* ---------- faixa escura: topo + abertura, no verde do fundo da logo ---------- */
+.faixa {
+  background: var(--floresta);
+  color: #fff;
+  overflow: hidden;
+}
+.topo {
+  display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+  max-width: 72rem; margin: 0 auto; padding: .75rem 1.25rem;
+}
+.marca img { height: 4.25rem; width: auto; }
+
+/* ---------- botões ---------- */
+.botao {
+  display: inline-flex; align-items: center; gap: .55rem;
+  background: var(--folha); color: var(--floresta); text-decoration: none;
+  font-weight: 700; padding: .85rem 1.3rem; border-radius: 999px;
+  border: 2px solid var(--folha);
+}
+.botao:hover { background: #6BC963; border-color: #6BC963; }
+.botao-claro { background: transparent; color: #fff; border-color: rgba(255,255,255,.55); }
+.botao-claro:hover { background: rgba(255,255,255,.08); border-color: #fff; }
+.botao-topo { padding: .55rem 1.05rem; font-size: .95rem; white-space: nowrap; }
+.botao-linha { background: transparent; color: var(--folha-escura); border-color: var(--folha-escura); }
+.botao-linha:hover { background: #E6F2E8; border-color: var(--folha-escura); }
+
+/* ---------- abertura: as folhas da logo, grandes, são o elemento marcante ---------- */
+.abertura {
+  position: relative;
+  display: grid; gap: 2rem; align-items: center;
+  max-width: 72rem; margin: 0 auto; padding: 2rem 1.25rem 4rem;
+}
+.abertura h1 {
+  font: 600 clamp(2.4rem, 6.5vw, 4.4rem)/1.05 var(--titulo);
+  letter-spacing: -.02em;
+  margin: 0 0 1.25rem;
+  max-width: 13ch;
+}
+.chamada { font-size: 1.2rem; color: var(--nevoa); max-width: 34ch; margin: 0 0 1.9rem; }
+.acoes { display: flex; flex-wrap: wrap; gap: .75rem; }
+.folhas { display: none; }
+
+@keyframes brotar {
+  from { opacity: 0; transform: translateY(18px) scale(.96); }
+  to   { opacity: 1; transform: none; }
+}
+
+/* ---------- seções claras ---------- */
+.servicos, .onde {
+  max-width: 72rem; margin: 0 auto; padding: 3.25rem 1.25rem;
+}
+h2 {
+  font: 600 clamp(1.6rem, 3.6vw, 2.25rem)/1.15 var(--titulo);
+  letter-spacing: -.01em; color: var(--floresta);
+  margin: 0 0 1.5rem;
+}
+h3 { font: 700 1.2rem/1.25 var(--titulo); margin: 0 0 .5rem; color: var(--folha-escura); }
+
+.servicos-lista { display: grid; gap: 1.75rem; }
+.servicos-lista article { border-top: 3px solid var(--folha); padding-top: 1rem; }
+.servicos-lista p { margin: 0; max-width: 38ch; }
+.nota { color: #4F5A54; font-size: .95rem; margin: 2rem 0 0; }
+
+.onde { display: grid; gap: 2.5rem; border-top: 1px solid var(--linha); }
+address { font-style: normal; font-size: 1.15rem; margin-bottom: 1.25rem; }
+.horario { border-collapse: collapse; font-size: 1.05rem; }
+.horario th, .horario td { text-align: left; vertical-align: top; padding: .6rem 1.5rem .6rem 0; border-bottom: 1px solid var(--linha); }
+.horario th { font-weight: 650; }
+
+/* ---------- rodapé ---------- */
+.rodape {
+  background: var(--floresta); color: var(--nevoa);
+  padding: 2.25rem 1.25rem 2rem; margin-top: 2rem;
+}
+.rodape > * { max-width: 72rem; margin-left: auto; margin-right: auto; }
+.rodape a { color: #fff; }
+.rodape-logo img { height: 3.5rem; width: auto; margin-bottom: 1rem; }
+.rt { font-size: .92rem; }
+.rodape-fino { font-size: .85rem; opacity: .85; margin-top: 1.5rem; }
+
+/* ---------- telas maiores ---------- */
+@media (min-width: 48rem) {
+  .marca img { height: 5.25rem; }
+  .abertura { grid-template-columns: 1.2fr .8fr; padding-top: 2.5rem; padding-bottom: 5rem; }
+  .folhas {
+    display: block; justify-self: end;
+    width: min(100%, 22rem);
+    animation: brotar 1100ms cubic-bezier(.2,.7,.2,1) both;
+  }
+  .servicos-lista { grid-template-columns: repeat(3, 1fr); gap: 2.5rem; }
+  .onde { grid-template-columns: 1fr 1fr; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .folhas { animation: none; }
+}
+@media print {
+  .faixa, .rodape { background: #fff; color: var(--tinta); }
+  .acoes, .botao-topo, .folhas { display: none; }
+}
