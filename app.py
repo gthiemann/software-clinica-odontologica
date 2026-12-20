@@ -1061,14 +1061,19 @@ def create_app(db_url=None):
             a = db.get(Appointment, appointment_id)
             if a and conv.patient_id and a.patient_id == conv.patient_id:
                 return a
-            if a and not conv.patient_id:
+            # Conversa sem paciente vinculado: só vale se o telefone da
+            # conversa for o do paciente da consulta (o id do botão sozinho
+            # não prova quem está respondendo).
+            if (a and not conv.patient_id and a.patient
+                    and phones_match(a.patient.phone, conv.phone)):
                 return a
             return None
         if not conv.patient_id:
             return None
+        # starts_at é hora local (digitada na agenda); _now() é UTC.
         return db.scalar(select(Appointment).where(
             Appointment.patient_id == conv.patient_id,
-            Appointment.starts_at >= _now() - timedelta(hours=2),
+            Appointment.starts_at >= datetime.now() - timedelta(hours=2),
             Appointment.status.in_(["agendado", "confirmado"])).order_by(
             Appointment.starts_at))
 
@@ -1321,9 +1326,10 @@ def create_app(db_url=None):
     def wa_send_pending_confirmations(hours_ahead=48):
         """Rotina chamável: confirma consultas próximas ainda não confirmadas."""
         now = _now()
+        local = datetime.now()  # starts_at é hora local; confirmation_sent_at é UTC
         appts = db.scalars(select(Appointment).where(
-            Appointment.starts_at >= now,
-            Appointment.starts_at <= now + timedelta(hours=hours_ahead),
+            Appointment.starts_at >= local,
+            Appointment.starts_at <= local + timedelta(hours=hours_ahead),
             Appointment.status == "agendado")).all()
         sent = skipped = 0
         for a in appts:
@@ -1353,12 +1359,16 @@ def create_app(db_url=None):
     def whatsapp_webhook():
         secret = app.config["WHATSAPP_APP_SECRET"]
         raw = request.get_data(cache=True) or b""
-        if secret:
-            expected = "sha256=" + hmac.new(
-                secret.encode(), raw, hashlib.sha256).hexdigest()
-            if not secrets.compare_digest(
-                    request.headers.get("X-Hub-Signature-256", ""), expected):
-                abort(403)
+        # Sem App Secret não há como saber se veio da Meta: recusa tudo.
+        # (Antes aceitava sem conferir, e qualquer um na internet podia
+        # mandar um "botão" cancelar:<id> e cancelar consultas.)
+        if not secret:
+            abort(503, "Webhook do WhatsApp desligado: falta WHATSAPP_APP_SECRET.")
+        expected = "sha256=" + hmac.new(
+            secret.encode(), raw, hashlib.sha256).hexdigest()
+        if not secrets.compare_digest(
+                request.headers.get("X-Hub-Signature-256", ""), expected):
+            abort(403)
         payload = request.get_json(silent=True) or {}
         for entry in payload.get("entry", []):
             for change in entry.get("changes", []):
@@ -1585,7 +1595,7 @@ def create_app(db_url=None):
         a = db.get(Appointment, aid) or abort(404)
         ok, message = wa_send_confirmation(a, sent_by=g.user.id)
         flash(message, "ok" if ok else "erro")
-        return redirect(request.form.get("back") or url_for(
+        return redirect(local_path(request.form.get("back")) or url_for(
             "agenda", dia=a.starts_at.date().isoformat()))
 
     @app.post("/whatsapp/confirmacoes/enviar")

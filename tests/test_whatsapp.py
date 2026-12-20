@@ -221,3 +221,28 @@ def test_conversao_oportunidade_e_agendamento(tmp_path):
         "starts_at": f"{tomorrow}T10:00", "duration_min": 30,
         "procedure": "Avaliação"}, follow_redirects=True)
     assert "Carlos Souza" in r.get_data(as_text=True)
+
+
+def test_webhook_sem_app_secret_recusa_tudo(tmp_path, monkeypatch):
+    # Sem App Secret não dá para saber se veio da Meta: nada é processado.
+    monkeypatch.setenv("WHATSAPP_APP_SECRET", "")
+    app, c = make_client(tmp_path)
+    r = post_webhook(c, webhook_payload("oi", "wamid-sem-secret"), sign=False)
+    assert r.status_code == 503
+    from app import WaConversation
+    db = app.extensions["db"]
+    assert db.query(WaConversation).count() == 0
+    db.remove()
+
+
+def test_botao_de_outro_telefone_nao_cancela(tmp_path):
+    # O id no botão (cancelar:<id>) não basta: tem de vir do telefone do paciente.
+    app, c = make_client(tmp_path)
+    _pid, aid, _tomorrow = setup_patient_and_appointment(c)
+    post_webhook(c, webhook_payload("Cancelar", "wamid-estranho",
+                                    phone="5511988887777",
+                                    button_id=f"cancelar:{aid}"))
+    from app import Appointment
+    db = app.extensions["db"]
+    assert db.get(Appointment, aid).status == "agendado"
+    db.remove()
