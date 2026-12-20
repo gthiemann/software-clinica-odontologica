@@ -402,6 +402,11 @@ def create_app(db_url=None):
         WHATSAPP_TEMPLATE_CONFIRMATION=os.environ.get(
             "WHATSAPP_TEMPLATE_CONFIRMATION", ""),
         WHATSAPP_TEMPLATE_LANG=os.environ.get("WHATSAPP_TEMPLATE_LANG", "pt_BR"),
+        # Gateway QR (whatsapp_gateway/): token compartilhado e filtro de
+        # remetentes (número de teste compartilhado com outros usos).
+        WHATSAPP_GATEWAY_TOKEN=os.environ.get("WHATSAPP_GATEWAY_TOKEN", ""),
+        WHATSAPP_QR_ONLY_PATIENTS=os.environ.get(
+            "WHATSAPP_QR_ONLY_PATIENTS", "1") != "0",
     )
     url = db_url or os.environ.get("DATABASE_URL", "sqlite:///clinica.db")
     if url.startswith("postgres://"):
@@ -1367,7 +1372,8 @@ def create_app(db_url=None):
                 + ". Você confirma presença?")
         sender = wa_sender()
         try:
-            if conv.in_24h_window or not sender.configured:
+            if (conv.in_24h_window or not sender.configured
+                    or not sender.needs_window):
                 result = sender.send_buttons(conv.phone, body, [
                     (f"confirmar:{appt.id}", "Confirmar"),
                     (f"remarcar:{appt.id}", "Remarcar"),
@@ -1394,7 +1400,7 @@ def create_app(db_url=None):
                           kind="interactive", intent="confirmar",
                           appointment_id=appt.id, sent_by=sent_by)
             db.commit()
-            return False, f"Falha no envio pela Cloud API: {exc}"
+            return False, f"Falha no envio pelo WhatsApp: {exc}"
         wa_record_out(conv, body, result, kind=kind, intent="confirmar",
                       appointment_id=appt.id, sent_by=sent_by)
         appt.confirmation_sent_at = _now()
@@ -1506,7 +1512,8 @@ def create_app(db_url=None):
                      c.open_demand.category == category]
         return render_template("whatsapp.html", convs=convs, q=q,
                                category=category,
-                               sender_configured=wa_sender().configured)
+                               sender_configured=wa_sender().configured,
+                               wa_mode=wa_sender().mode)
 
     @app.route("/whatsapp/<int:cid>")
     @login_required(*WA_ROLES)
@@ -1520,7 +1527,8 @@ def create_app(db_url=None):
         return render_template(
             "whatsapp_detail.html", conv=conv, dentists=dentists, staff=staff,
             demand_status=DEMAND_STATUS, opp_status=OPPORTUNITY_STATUS,
-            sender_configured=wa_sender().configured)
+            sender_configured=wa_sender().configured,
+            wa_mode=wa_sender().mode)
 
     @app.post("/whatsapp/<int:cid>/responder")
     @login_required(*WA_ROLES)
@@ -1531,7 +1539,8 @@ def create_app(db_url=None):
             flash("Escreva a mensagem.", "erro")
         elif conv.opt_out:
             flash("Paciente em opt-out: não envie mensagens.", "erro")
-        elif wa_sender().configured and not conv.in_24h_window:
+        elif (wa_sender().configured and wa_sender().needs_window
+              and not conv.in_24h_window):
             flash("Fora da janela de 24h: a Meta só aceita template "
                   "aprovado. Aguarde o paciente chamar ou use um template "
                   "de confirmação pela agenda.", "erro")
@@ -1687,6 +1696,81 @@ def create_app(db_url=None):
               f"{skipped} ignorada(s) (sem consentimento/telefone, já "
               "enviada ou fora da janela sem template).", "ok")
         return redirect(url_for("whatsapp_inbox"))
+
+    # ---- conexão por QR (gateway Baileys, igual ao bot da manutenção) ----
+    def wa_gateway():
+        sender = wa_sender()
+        return sender if getattr(sender, "mode", "") == "qr" else None
+
+    @app.route("/whatsapp/conexao")
+    @login_required("admin")
+    def whatsapp_connection():
+        gw = wa_gateway()
+        return render_template(
+            "whatsapp_connection.html", gw=gw,
+            st=gw.status() if gw else None, wa_mode=wa_sender().mode,
+            only_patients=app.config["WHATSAPP_QR_ONLY_PATIENTS"],
+            pair_code=session.pop("wa_pair_code", None))
+
+    @app.post("/whatsapp/conexao/codigo")
+    @login_required("admin")
+    def whatsapp_connection_code():
+        gw = wa_gateway() or abort(404)
+        phone = request.form.get("phone", "")
+        if not normalize_phone_br(phone):
+            flash("Informe o número com DDD.", "erro")
+        else:
+            try:
+                session["wa_pair_code"] = gw.pair(phone)
+                audit("pedir código de conexão whatsapp", "whatsapp")
+                db.commit()
+            except Exception as exc:
+                flash(f"Não foi possível gerar o código: {exc}", "erro")
+        return redirect(url_for("whatsapp_connection"))
+
+    @app.post("/whatsapp/conexao/sair")
+    @login_required("admin")
+    def whatsapp_connection_logout():
+        gw = wa_gateway() or abort(404)
+        try:
+            gw.logout()
+            audit("desconectar whatsapp", "whatsapp")
+            db.commit()
+            flash("Aparelho desvinculado. Um QR novo aparece em instantes.",
+                  "ok")
+        except Exception as exc:
+            flash(f"Falha ao desconectar: {exc}", "erro")
+        return redirect(url_for("whatsapp_connection"))
+
+    @app.route("/webhooks/whatsapp-qr", methods=["POST"])
+    def whatsapp_qr_webhook():
+        """Mensagens que o gateway QR recebeu (só conversas individuais)."""
+        token = app.config["WHATSAPP_GATEWAY_TOKEN"]
+        if not token:
+            abort(503, "Gateway QR desligado: falta WHATSAPP_GATEWAY_TOKEN.")
+        if not secrets.compare_digest(
+                request.headers.get("X-Gateway-Token", ""), token):
+            abort(403)
+        m = request.get_json(silent=True) or {}
+        phone = normalize_phone_br(str(m.get("from", "")))
+        if not phone:
+            return {"status": "ignorada", "motivo": "sem telefone"}
+        # Número de teste compartilhado: por padrão só conversa com quem já é
+        # paciente; o resto nem é gravado (não guarda dado de terceiros).
+        if (app.config["WHATSAPP_QR_ONLY_PATIENTS"]
+                and not wa_find_patient(phone)):
+            return {"status": "ignorada", "motivo": "não é paciente"}
+        kind = str(m.get("kind") or "text")[:20]
+        text = str(m.get("text") or "")[:4000]
+        if not text and kind != "text":
+            text = f"[{kind} recebido — ver no WhatsApp]"
+        conv = wa_get_conversation(phone, str(m.get("name") or "")[:120])
+        wa_process_inbound(conv, text,
+                           button_id=str(m.get("button_id") or "")[:60],
+                           wamid=str(m.get("id") or "")[:100] or None,
+                           kind=kind)
+        db.commit()
+        return {"status": "ok"}
 
     @app.get("/saude")
     def health():

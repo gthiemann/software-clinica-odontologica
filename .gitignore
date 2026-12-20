@@ -6,3 +6,4 @@ __pycache__/
 backups/
 dados/
 .env.bak-*
+whatsapp_gateway/node_modules/

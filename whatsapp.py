@@ -139,9 +139,16 @@ class WhatsAppSender:
         self.api_version = api_version or "v22.0"
         self.transport = transport or self._http_transport
 
+    # A Cloud API só aceita texto livre dentro da janela de 24h.
+    needs_window = True
+
     @property
     def configured(self):
         return bool(self.token and self.phone_number_id)
+
+    @property
+    def mode(self):
+        return "cloud" if self.configured else "simulado"
 
     @staticmethod
     def _http_transport(url, headers, payload):
@@ -205,11 +212,97 @@ class WhatsAppSender:
                          "components": components}})
 
 
+class GatewaySender:
+    """Envio pelo gateway QR (whatsapp_gateway/: Baileys, dispositivo
+    vinculado, igual ao bot da manutenção). NÃO é a API oficial: serve para
+    teste/uso interno. Sem janela de 24h nem templates; botões viram texto
+    ("responda CONFIRMAR, REMARCAR ou CANCELAR"), que o classificador entende.
+
+    `transport` é injetável para testes: callable(method, path, payload) ->
+    dict de resposta do gateway.
+    """
+
+    needs_window = False
+    mode = "qr"
+
+    def __init__(self, url, token, transport=None):
+        self.url = (url or "").rstrip("/")
+        self.token = token or ""
+        self.transport = transport or self._http_transport
+
+    @property
+    def configured(self):
+        return bool(self.url and self.token)
+
+    def _http_transport(self, method, path, payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            self.url + path, data=data, method=method,
+            headers={"X-Gateway-Token": self.token,
+                     "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = json.loads(exc.read().decode("utf-8")).get("erro", "")
+            except ValueError:
+                detail = ""
+            raise RuntimeError(f"gateway {exc.code}: {detail}") from exc
+
+    # --- conexão (página WhatsApp → Conexão) ---
+    def status(self):
+        try:
+            st = self.transport("GET", "/status")
+        except Exception as exc:  # contêiner parado, rede etc.
+            return {"status": "gateway fora do ar", "qr": None, "me": None,
+                    "erro": str(exc)}
+        qr = st.get("qr") or None
+        if qr and not str(qr).startswith("data:image/png;base64,"):
+            qr = None
+        return {"status": st.get("status", "?"), "qr": qr,
+                "me": st.get("me"), "erro": st.get("erro")}
+
+    def pair(self, phone):
+        return self.transport("POST", "/pair",
+                              {"phone": normalize_phone_br(phone)}).get("code")
+
+    def logout(self):
+        return self.transport("POST", "/logout", {})
+
+    # --- envio (mesma interface do WhatsAppSender) ---
+    def send_text(self, phone, body):
+        r = self.transport("POST", "/send",
+                           {"to": normalize_phone_br(phone), "text": body})
+        return {"status": "enviada", "wamid": r.get("id"),
+                "payload": {"to": phone, "text": body}}
+
+    def send_buttons(self, phone, body, buttons):
+        options = [title.upper() for _bid, title in buttons[:3]]
+        if len(options) > 1:
+            hint = ", ".join(options[:-1]) + " ou " + options[-1]
+        else:
+            hint = "".join(options)
+        return self.send_text(phone, f"{body}\n\nResponda {hint}.")
+
+    def send_template(self, phone, template_name, language="pt_BR",
+                      params=None):
+        body = " · ".join(str(p) for p in (params or [])) or template_name
+        return self.send_text(phone, body)
+
+
 def sender_from_env():
-    return WhatsAppSender(
+    """Cloud API se houver credenciais da Meta; senão, gateway QR se houver
+    token do gateway; senão, modo simulado (nada sai)."""
+    cloud = WhatsAppSender(
         token=os.environ.get("WHATSAPP_TOKEN", ""),
         phone_number_id=os.environ.get("WHATSAPP_PHONE_NUMBER_ID", ""),
         api_version=os.environ.get("WHATSAPP_API_VERSION", "v22.0"))
+    if cloud.configured:
+        return cloud
+    gateway = GatewaySender(os.environ.get("WHATSAPP_GATEWAY_URL", ""),
+                            os.environ.get("WHATSAPP_GATEWAY_TOKEN", ""))
+    return gateway if gateway.configured else cloud
 
 
 def llm_reply(text, context):

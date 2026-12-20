@@ -1,0 +1,75 @@
+{% extends "base.html" %}
+{% block title %}Conexão do WhatsApp — {{ clinic }}{% endblock %}
+{% block content %}
+{% if st and st.status != 'conectado' %}<meta http-equiv="refresh" content="8">{% endif %}
+<h1>WhatsApp — conexão</h1>
+<p><a href="{{ url_for('whatsapp_inbox') }}">← caixa de entrada</a></p>
+
+{% if wa_mode == 'cloud' %}
+<section class="cartao">
+  <p><span class="status confirmado">API oficial (Cloud API da Meta)</span></p>
+  <p>O envio está pela API oficial, configurada no <code>.env</code> do servidor. A conexão por QR não é usada
+  enquanto houver <code>WHATSAPP_TOKEN</code> e <code>WHATSAPP_PHONE_NUMBER_ID</code>.</p>
+</section>
+{% elif not gw %}
+<section class="cartao">
+  <p><span class="status">modo simulado</span></p>
+  <p>Nenhuma forma de envio configurada. Para conectar por QR, defina <code>WHATSAPP_GATEWAY_TOKEN</code> no
+  <code>.env</code> do servidor e recrie os contêineres (<code>docker compose up -d</code>).</p>
+</section>
+{% else %}
+<section class="cartao">
+  {% if st.status == 'conectado' %}
+    <p><span class="status confirmado">conectado</span> como <strong>+{{ st.me }}</strong></p>
+    <p class="mutado">Conversas individuais com pacientes chegam na caixa de entrada; grupos são ignorados.</p>
+    <form method="post" action="{{ url_for('whatsapp_connection_logout') }}"
+          onsubmit="return confirm('Desvincular este aparelho? Será preciso ler o QR de novo.')">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button type="submit">Desconectar</button>
+    </form>
+  {% else %}
+    <p><span class="status">{{ st.status }}</span>{% if st.erro %} <span class="mutado">({{ st.erro }})</span>{% endif %}</p>
+    {% if st.qr %}
+      <p>No celular do número: <strong>WhatsApp → ⋮ (ou Configurações) → Dispositivos conectados →
+      Conectar dispositivo</strong> e aponte para o código. A página atualiza sozinha.</p>
+      <img src="{{ st.qr }}" alt="QR Code para conectar o WhatsApp" width="300" height="300"
+           style="border:1px solid #dde6ea;border-radius:8px;padding:6px;background:#fff">
+    {% elif st.status == 'gateway fora do ar' %}
+      <p>O contêiner do gateway não respondeu. No servidor: <code>docker compose ps</code> e
+      <code>docker compose logs wa-gateway</code>.</p>
+    {% else %}
+      <p class="mutado">Gerando o QR Code… a página atualiza sozinha.</p>
+    {% endif %}
+    <h2>Ou conectar por código</h2>
+    <form method="post" action="{{ url_for('whatsapp_connection_code') }}" class="busca">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input name="phone" placeholder="Número com DDD, ex.: (41) 3333-4444" required>
+      <button type="submit">Gerar código</button>
+    </form>
+    {% if pair_code %}
+      <p>Código: <strong style="font-size:1.4rem;letter-spacing:.15em">{{ pair_code }}</strong></p>
+      <p class="mutado">No celular: Dispositivos conectados → Conectar dispositivo → Conectar com número de
+      telefone, e digite o código.</p>
+    {% endif %}
+  {% endif %}
+</section>
+
+<section class="cartao">
+  <h2>Como funciona</h2>
+  <ul>
+    <li>O sistema entra como um <strong>dispositivo conectado</strong> do número (como o WhatsApp Web), igual ao
+    bot da manutenção. O celular continua funcionando normalmente.</li>
+    <li>Só <strong>conversas individuais</strong> são tratadas; grupos ficam com o celular e com outros bots.</li>
+    {% if only_patients %}
+    <li><strong>Só pacientes cadastrados</strong>: mensagens de quem não está no cadastro (com o mesmo telefone)
+    são ignoradas e não ficam gravadas. Para testar, cadastre o seu celular como paciente, com consentimento.</li>
+    {% else %}
+    <li>Mensagens de qualquer número entram na caixa de entrada (<code>WHATSAPP_QR_ONLY_PATIENTS=0</code>).</li>
+    {% endif %}
+    <li>Confirmação de presença vai como texto: o paciente responde CONFIRMAR, REMARCAR ou CANCELAR.</li>
+    <li>Não é a API oficial da Meta: use para teste. Envio automático em volume por esse caminho pode levar a
+    bloqueio do número pelo WhatsApp.</li>
+  </ul>
+</section>
+{% endif %}
+{% endblock %}
