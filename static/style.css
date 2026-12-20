@@ -35,3 +35,8 @@ h1{font-size:1.45rem}h2{font-size:1.15rem}
 .mutado{color:#678;font-size:.9rem}
 @media(max-width:640px){table{font-size:.88rem}.container{padding:.6rem}}
 @media print{.topo,.nao-imprimir{display:none}body{background:#fff}}
+
+.conversa{display:flex;flex-direction:column;gap:.5rem}
+.bolha{max-width:78%;padding:.55rem .8rem;border-radius:12px;background:#eef3f5;align-self:flex-start;white-space:pre-wrap}
+.bolha.out{background:#d9f0dd;align-self:flex-end}
+.bolha .mutado{font-size:.78rem;margin-top:.25rem}

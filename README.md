@@ -1,10 +1,20 @@
 # Software de gestão para clínica odontológica — MVP
 
-Primeiro incremento funcional: login com perfis, pacientes
-(particular/convênio), agenda por dentista, prontuário básico
-(anamnese + evolução), orçamentos, financeiro básico (recebimentos),
-estoque com etiquetagem QR e baixa por leitura/digitação do código,
-dashboard do dia.
+Incremento 1: login com perfis, pacientes (particular/convênio),
+agenda por dentista, prontuário básico (anamnese + evolução),
+orçamentos, financeiro básico (recebimentos), estoque com
+etiquetagem QR e baixa por leitura/digitação do código, dashboard.
+
+Incremento 2 — WhatsApp oficial (Cloud API da Meta): webhook com
+verificação e assinatura, caixa de entrada com triagem de demandas
+(agendamento, orçamento, dúvida, urgência/dor, convênio, outro),
+confirmação de presença com botões confirmar/remarcar/cancelar
+atualizando a agenda, oportunidades de orçamento a partir das
+conversas, interação natural em pt-BR por intenções (saudação,
+agendar, preço, convênio, endereço/horário, dor/urgência, humano,
+opt-out) com guardrails — sem diagnóstico, preço fechado só com
+avaliação, urgência chama humano. Sem credenciais Meta, o envio é
+simulado e registrado; nada sai de verdade.
 
 **Stack:** Python 3.12 + Flask + SQLAlchemy, PostgreSQL em produção
 (Docker Compose), SQLite para teste local, QR gerado com `segno`
@@ -96,9 +106,18 @@ no `.env` (a URL pública entra no QR das etiquetas de estoque).
 ### Atualizar
 
 ```bash
-cd /opt/clinica
-# backup antes (ver abaixo), depois copie os arquivos novos e:
+cd ~/clinica   # ou /opt/clinica, conforme a instalação
+# 1) BACKUP antes de atualizar (ver seção Backup)
+docker compose exec -T db pg_dump -U clinica clinica | gzip > backups/clinica-$(date +%F-%H%M).sql.gz
+# 2) código novo
+git pull
+# 3) variáveis novas do WhatsApp no .env (ver .env.example)
+nano .env
+# 4) subir — as tabelas/colunas novas são criadas sozinhas na subida,
+#    sem apagar dados (migração leve idempotente)
 docker compose up -d --build
+curl http://127.0.0.1:8087/saude
+docker compose logs -f app
 ```
 
 ## Variáveis de ambiente
@@ -113,6 +132,88 @@ docker compose up -d --build
 | `APP_PORT` | porta local (127.0.0.1) do app, padrão 8087 |
 | `ADMIN_USERNAME/NAME/PASSWORD` | admin inicial, só na primeira subida |
 | `DATABASE_URL` | uso fora do Compose (ex.: `sqlite:///clinica.db`) |
+| `CLINIC_ADDRESS/HOURS/INSURERS` | usados nas respostas automáticas do WhatsApp |
+| `WHATSAPP_TOKEN` | token permanente da Cloud API (só no .env do servidor) |
+| `WHATSAPP_PHONE_NUMBER_ID` | ID do número na WABA (não é o número em si) |
+| `WHATSAPP_VERIFY_TOKEN` | token inventado por você, igual no webhook da Meta |
+| `WHATSAPP_APP_SECRET` | App Secret da Meta (valida assinatura do webhook) |
+| `WHATSAPP_TEMPLATE_CONFIRMATION` | nome do template aprovado de confirmação |
+| `WHATSAPP_TEMPLATE_LANG` | idioma do template (padrão `pt_BR`) |
+| `WHATSAPP_LLM_ENABLED/API_KEY` | LLM opcional nas respostas (desligado) |
+
+## WhatsApp oficial — o que providenciar na Meta
+
+Pré-requisitos (conta do Guilherme; **nenhum token/senha vai para o
+chat nem para o repositório — só para o `.env` do servidor**):
+
+1. App no [Meta for Developers](https://developers.facebook.com)
+   com o produto **WhatsApp** adicionado.
+2. **WABA** (WhatsApp Business Account) da clínica vinculada ao app e
+   o número da clínica registrado na Cloud API. Atenção: número que
+   entra na Cloud API sai do app WhatsApp Business comum — avalie usar
+   o número atual ou um número dedicado.
+3. **Token permanente**: usuário do sistema (System User) no Business
+   Manager com permissões `whatsapp_business_messaging` e
+   `whatsapp_business_management`, gerando token sem expiração.
+   Vai em `WHATSAPP_TOKEN`. O `WHATSAPP_PHONE_NUMBER_ID` aparece na
+   tela de configuração da API do app.
+4. **Webhook**: na configuração do WhatsApp do app, Callback URL
+   `https://clinica.iothiemann.com.br/webhooks/whatsapp` (precisa de
+   HTTPS público válido — o túnel SSH não serve para a Meta) e Verify
+   Token igual ao `WHATSAPP_VERIFY_TOKEN` do `.env`. Assine o campo
+   `messages`. Copie o **App Secret** para `WHATSAPP_APP_SECRET`.
+5. **Template de confirmação** aprovado (categoria utilidade), para
+   falar fora da janela de 24h. Sugestão de texto com 3 variáveis
+   (nome, data/hora, dentista), nome `confirmacao_consulta`:
+
+   > Olá, {{1}}! Aqui é da clínica. Sua consulta está agendada para
+   > {{2}} com {{3}}. Você confirma presença? Responda CONFIRMAR,
+   > REMARCAR ou CANCELAR.
+
+   Com botões de resposta rápida no template, os payloads devem ser
+   `confirmar`, `remarcar`, `cancelar` (o sistema também entende a
+   resposta digitada). Dentro da janela de 24h o sistema manda
+   botões interativos ligados ao agendamento específico.
+6. Preencha `CLINIC_ADDRESS`, `CLINIC_HOURS` e `CLINIC_INSURERS` no
+   `.env` para as respostas automáticas ficarem completas.
+
+### Como funciona no dia a dia
+
+- Paciente chama no WhatsApp → conversa cai na **caixa de entrada**
+  já triada (categoria, prioridade, responsável), vinculada ao
+  paciente pelo telefone quando houver cadastro.
+- A automação responde o básico em pt-BR; dor/urgência e pedido de
+  atendente pausam a automação e chamam a equipe. Qualquer conversa
+  pode ser assumida/pausada manualmente.
+- Confirmação: botão **WhatsApp ✓?** em cada consulta da agenda, ou
+  **Enviar confirmações das próximas 48h** na caixa de entrada.
+  Rotina diária por cron no servidor:
+
+  ```cron
+  0 8 * * 1-6 cd ~/clinica && docker compose exec -T app python app.py confirmacoes-whatsapp
+  ```
+
+  Só envia para paciente com consentimento registrado e sem opt-out
+  (responder "parar" encerra as automáticas).
+- Preço/orçamento vira **oportunidade** com status e follow-up;
+  agendamento pode ser criado direto da conversa.
+
+### Roteiro de teste com número real
+
+1. Sem credenciais Meta: suba o sistema, abra **WhatsApp** — deve
+   aparecer o aviso de modo simulado.
+2. Com credenciais e webhook configurados: de um celular pessoal,
+   mande "oi" para o número da clínica → a conversa aparece na caixa
+   de entrada e a automação responde.
+3. Mande "quanto custa um implante?" → demanda de orçamento +
+   oportunidade criadas, resposta sem preço fechado.
+4. Cadastre esse celular como paciente com consentimento, agende
+   para amanhã e clique em **WhatsApp ✓?** na agenda → chega a
+   confirmação com botões; toque em **Confirmar** → agenda muda para
+   confirmado. Repita testando **Cancelar** → consulta cancelada e
+   demanda alta para a recepção.
+5. Mande "estou com dor" → demanda urgente e automação pausada.
+   Mande "parar" → opt-out registrado.
 
 ## Backup
 
@@ -154,12 +255,14 @@ são eles que aparecem na agenda.
 
 ## Limitações deste incremento
 
-- Sem WhatsApp/Instagram ainda (confirmação, triagem, postagens) —
-  próximo incremento, via integração oficial Meta
+- Sem Instagram, resgate de carteira e prospecção ainda (base de
+  conversas/oportunidades já preparada)
+- Interação natural por regras/intenções em pt-BR; LLM é ponto de
+  extensão opcional desligado (`whatsapp.py: llm_reply`)
 - Sem odontograma visual, anexos de imagem/raio-X, prescrição/atestado
 - Sem pesquisa automática de preços/compras, TISS/guias, contas a
   pagar, parcelas/inadimplência, relatórios além do dashboard
-- Sem migração de esquema automatizada (Alembic): mudanças futuras de
-  tabela serão tratadas com script de migração antes de atualizar
+- Sem Alembic: tabelas novas via `create_all` e colunas novas via
+  migração leve idempotente na subida; backup antes de atualizar
 - Leitura de QR pela câmera depende do navegador (Chrome/Android com
   BarcodeDetector); leitor USB e digitação do código sempre funcionam

@@ -22,6 +22,17 @@
   {% else %}<p>Nenhuma consulta agendada para hoje.</p>{% endif %}
 </section>
 
+{% if wa_demands %}
+<section class="cartao">
+  <h2>💬 WhatsApp — demandas abertas <a class="botao" href="{{ url_for('whatsapp_inbox') }}">abrir caixa de entrada</a></h2>
+  <table><tr><th>Contato</th><th>Categoria</th><th>Prioridade</th><th>Resumo</th></tr>
+  {% for d in wa_demands %}
+  <tr><td><a href="{{ url_for('whatsapp_detail', cid=d.conversation_id) }}">{{ d.conversation.display_name }}</a></td>
+  <td>{{ category_labels[d.category] }}</td><td>{{ d.priority }}</td><td>{{ d.summary[:80] }}</td></tr>
+  {% endfor %}</table>
+</section>
+{% endif %}
+
 {% if low or soon %}
 <section class="cartao">
   <h2>⚠️ Alertas de estoque <a class="botao" href="{{ url_for('stock') }}">abrir estoque</a></h2>

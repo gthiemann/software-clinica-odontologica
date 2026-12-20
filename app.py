@@ -1,9 +1,12 @@
-"""Software de gestão para clínica odontológica — MVP incremento 1.
+"""Software de gestão para clínica odontológica — MVP + WhatsApp (incremento 2).
 
 Stack: Python/Flask + SQLAlchemy. PostgreSQL em produção (Docker Compose),
 SQLite para desenvolvimento/teste local. Interface server-side em pt-BR,
 sem dependência de CDN.
 """
+import hashlib
+import hmac
+import json
 import os
 import re
 import secrets
@@ -14,8 +17,11 @@ from functools import wraps
 import segno
 from flask import (Flask, abort, flash, g, redirect, render_template, request,
                    session, url_for)
+from whatsapp import (CATEGORY_LABELS, DEMAND_STATUS, INTENTS,
+                      OPPORTUNITY_STATUS, classify_intent, llm_reply,
+                      normalize_phone_br, phones_match, sender_from_env)
 from sqlalchemy import (Boolean, Date, DateTime, ForeignKey, Integer, String,
-                        Text, create_engine, func, select)
+                        Text, create_engine, func, inspect, select, text)
 from sqlalchemy.orm import (DeclarativeBase, Mapped, mapped_column,
                             relationship, scoped_session, sessionmaker)
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -80,6 +86,8 @@ class Appointment(Base):
     procedure: Mapped[str] = mapped_column(String(160), default="")
     status: Mapped[str] = mapped_column(String(20), default="agendado")
     notes: Mapped[str] = mapped_column(Text, default="")
+    confirmation_sent_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    confirmation_channel: Mapped[str] = mapped_column(String(20), default="")
     patient = relationship("Patient", back_populates="appointments")
     dentist = relationship("User")
     @property
@@ -193,6 +201,106 @@ class AuditLog(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 
+def _now():
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class WaConversation(Base):
+    """Conversa de WhatsApp (um número = uma conversa)."""
+    __tablename__ = "wa_conversations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    phone: Mapped[str] = mapped_column(String(20), unique=True, index=True)
+    contact_name: Mapped[str] = mapped_column(String(160), default="")
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"), nullable=True)
+    automation_paused: Mapped[bool] = mapped_column(Boolean, default=False)
+    opt_out: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_inbound_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    last_message_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    patient = relationship("Patient")
+    messages = relationship("WaMessage", back_populates="conversation",
+                            order_by="WaMessage.id")
+    demands = relationship("WaDemand", back_populates="conversation",
+                           order_by="WaDemand.id.desc()")
+    opportunities = relationship("WaOpportunity", back_populates="conversation",
+                                 order_by="WaOpportunity.id.desc()")
+
+    @property
+    def display_name(self):
+        if self.patient:
+            return self.patient.name
+        return self.contact_name or self.phone
+
+    @property
+    def in_24h_window(self):
+        return bool(self.last_inbound_at and
+                    _now() - self.last_inbound_at < timedelta(hours=24))
+
+    @property
+    def open_demand(self):
+        for d in self.demands:
+            if d.status not in ("resolvida", "cancelada"):
+                return d
+        return None
+
+
+class WaMessage(Base):
+    __tablename__ = "wa_messages"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("wa_conversations.id"), index=True)
+    direction: Mapped[str] = mapped_column(String(3))  # in | out
+    wamid: Mapped[str] = mapped_column(String(120), unique=True, nullable=True, index=True)
+    kind: Mapped[str] = mapped_column(String(20), default="text")
+    body: Mapped[str] = mapped_column(Text, default="")
+    intent: Mapped[str] = mapped_column(String(30), default="")
+    # recebida | enviada | simulada | pendente | entregue | lida | falhou
+    status: Mapped[str] = mapped_column(String(20), default="recebida")
+    appointment_id: Mapped[int] = mapped_column(ForeignKey("appointments.id"), nullable=True)
+    sent_by: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    conversation = relationship("WaConversation", back_populates="messages")
+    sender = relationship("User")
+
+
+class WaDemand(Base):
+    """Demanda triada a partir de uma conversa."""
+    __tablename__ = "wa_demands"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("wa_conversations.id"), index=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"), nullable=True)
+    category: Mapped[str] = mapped_column(String(20), default="outro")
+    status: Mapped[str] = mapped_column(String(30), default="nova")
+    priority: Mapped[str] = mapped_column(String(10), default="normal")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    assigned_to: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=True)
+    appointment_id: Mapped[int] = mapped_column(ForeignKey("appointments.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+    conversation = relationship("WaConversation", back_populates="demands")
+    patient = relationship("Patient")
+    assignee = relationship("User")
+    appointment = relationship("Appointment")
+
+
+class WaOpportunity(Base):
+    """Oportunidade de orçamento nascida de uma conversa."""
+    __tablename__ = "wa_opportunities"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("wa_conversations.id"), index=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"), nullable=True)
+    interest: Mapped[str] = mapped_column(String(255), default="")
+    status: Mapped[str] = mapped_column(String(30), default="novo")
+    estimated_cents: Mapped[int] = mapped_column(Integer, nullable=True)
+    follow_up_date: Mapped[date] = mapped_column(Date, nullable=True)
+    budget_id: Mapped[int] = mapped_column(ForeignKey("budgets.id"), nullable=True)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+    conversation = relationship("WaConversation", back_populates="opportunities")
+    patient = relationship("Patient")
+    budget = relationship("Budget")
+
+
 def parse_money(value):
     """'1.234,56' ou '1234.56' -> centavos (int). Levanta ValueError."""
     s = (value or "").strip().replace("R$", "").strip()
@@ -211,6 +319,31 @@ def fmt_money(cents):
     return f"R$ {cents // 100:,}".replace(",", ".") + f",{abs(cents) % 100:02d}"
 
 
+def _ensure_columns(engine):
+    """Migração leve e idempotente para banco já em uso (sem Alembic).
+
+    create_all cria as tabelas novas; aqui só adicionamos colunas novas em
+    tabelas existentes. Nunca apaga nem altera dados. Faça backup antes de
+    atualizar (ver README).
+    """
+    wanted = {
+        "appointments": {
+            "confirmation_sent_at": "TIMESTAMP",
+            "confirmation_channel": "VARCHAR(20) DEFAULT ''",
+        },
+    }
+    insp = inspect(engine)
+    with engine.begin() as conn:
+        for table, columns in wanted.items():
+            if not insp.has_table(table):
+                continue
+            existing = {c["name"] for c in insp.get_columns(table)}
+            for name, ddl in columns.items():
+                if name not in existing:
+                    conn.execute(text(
+                        f'ALTER TABLE "{table}" ADD COLUMN "{name}" {ddl}'))
+
+
 def create_app(db_url=None):
     app = Flask(__name__)
     app.config.update(
@@ -221,6 +354,14 @@ def create_app(db_url=None):
         PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
         CLINIC_NAME=os.environ.get("CLINIC_NAME", "Clínica Odontológica"),
         PUBLIC_URL=os.environ.get("PUBLIC_URL", "").rstrip("/"),
+        CLINIC_ADDRESS=os.environ.get("CLINIC_ADDRESS", ""),
+        CLINIC_HOURS=os.environ.get("CLINIC_HOURS", ""),
+        CLINIC_INSURERS=os.environ.get("CLINIC_INSURERS", ""),
+        WHATSAPP_VERIFY_TOKEN=os.environ.get("WHATSAPP_VERIFY_TOKEN", ""),
+        WHATSAPP_APP_SECRET=os.environ.get("WHATSAPP_APP_SECRET", ""),
+        WHATSAPP_TEMPLATE_CONFIRMATION=os.environ.get(
+            "WHATSAPP_TEMPLATE_CONFIRMATION", ""),
+        WHATSAPP_TEMPLATE_LANG=os.environ.get("WHATSAPP_TEMPLATE_LANG", "pt_BR"),
     )
     url = db_url or os.environ.get("DATABASE_URL", "sqlite:///clinica.db")
     if url.startswith("postgres://"):
@@ -230,7 +371,9 @@ def create_app(db_url=None):
     engine = create_engine(url, pool_pre_ping=True)
     db = scoped_session(sessionmaker(bind=engine, expire_on_commit=False))
     app.extensions["db"] = db
+    app.extensions["whatsapp_sender"] = sender_from_env()
     Base.metadata.create_all(engine)
+    _ensure_columns(engine)
 
     # Admin inicial por variável de ambiente (só se ainda não houver usuários)
     admin_pw = os.environ.get("ADMIN_PASSWORD", "")
@@ -256,16 +399,22 @@ def create_app(db_url=None):
             g.user = None
         if "csrf" not in session:
             session["csrf"] = secrets.token_urlsafe(32)
-        if request.method == "POST":
+        if request.method == "POST" and not request.path.startswith(
+                "/webhooks/"):
             if not secrets.compare_digest(request.form.get("csrf", ""),
                                           session.get("csrf", "")):
                 abort(400, "Token CSRF inválido. Recarregue a página.")
 
     @app.context_processor
     def inject():
+        wa_open = 0
+        if g.get("user"):
+            wa_open = db.scalar(select(func.count(WaDemand.id)).where(
+                WaDemand.status.notin_(["resolvida", "cancelada"]))) or 0
         return {"user": g.get("user"), "csrf": session.get("csrf", ""),
                 "clinic": app.config["CLINIC_NAME"], "roles": ROLES,
-                "fmt_money": fmt_money, "today": date.today()}
+                "fmt_money": fmt_money, "today": date.today(),
+                "wa_open": wa_open, "category_labels": CATEGORY_LABELS}
 
     def login_required(*roles):
         def deco(fn):
@@ -380,10 +529,14 @@ def create_app(db_url=None):
         received_month = db.scalar(select(func.coalesce(
             func.sum(Payment.amount_cents), 0)).where(
             Payment.paid_at >= today.replace(day=1))) or 0
+        wa_demands = db.scalars(select(WaDemand).where(
+            WaDemand.status.notin_(["resolvida", "cancelada"])).order_by(
+            WaDemand.priority.desc(), WaDemand.created_at).limit(8)).all()
         return render_template("dashboard.html", todays=todays, pending=pending,
                                low=low, soon=soon,
                                received_today=received_today,
-                               received_month=received_month)
+                               received_month=received_month,
+                               wa_demands=wa_demands)
 
     # ---------------- pacientes ----------------
     def patient_from_form(p):
@@ -815,6 +968,621 @@ def create_app(db_url=None):
                   f"Saldo do lote: {lot.qty_balance}.", "ok")
         return redirect(url_for("stock"))
 
+    # ---------------- WhatsApp (Cloud API oficial) ----------------
+    WA_ROLES = ("admin", "recepcao", "dentista")
+
+    def wa_sender():
+        return app.extensions["whatsapp_sender"]
+
+    def wa_find_patient(phone):
+        for p in db.scalars(select(Patient).where(Patient.active)):
+            if p.phone and phones_match(p.phone, phone):
+                return p
+        return None
+
+    def wa_get_conversation(phone, contact_name=""):
+        phone = normalize_phone_br(phone)
+        conv = db.scalar(select(WaConversation).where(
+            WaConversation.phone == phone))
+        if not conv:
+            patient = wa_find_patient(phone)
+            conv = WaConversation(phone=phone, contact_name=contact_name,
+                                  patient_id=patient.id if patient else None)
+            db.add(conv)
+            db.flush()
+        elif contact_name and not conv.contact_name:
+            conv.contact_name = contact_name
+        if not conv.patient_id:
+            patient = wa_find_patient(phone)
+            if patient:
+                conv.patient_id = patient.id
+        return conv
+
+    def wa_record_out(conv, body, result, kind="text", intent="",
+                      appointment_id=None, sent_by=None):
+        msg = WaMessage(conversation_id=conv.id, direction="out",
+                        wamid=result.get("wamid"), kind=kind, body=body,
+                        intent=intent, status=result.get("status", "simulada"),
+                        appointment_id=appointment_id, sent_by=sent_by)
+        db.add(msg)
+        conv.last_message_at = _now()
+        return msg
+
+    def wa_send_text(conv, body, intent="", appointment_id=None, sent_by=None):
+        try:
+            result = wa_sender().send_text(conv.phone, body)
+        except Exception as exc:  # Graph API fora do ar etc.: registra e segue
+            result = {"status": "falhou", "wamid": None}
+            app.logger.warning("WhatsApp envio falhou: %s", exc)
+        return wa_record_out(conv, body, result, intent=intent,
+                             appointment_id=appointment_id, sent_by=sent_by)
+
+    def wa_upsert_demand(conv, category, priority, summary,
+                         appointment_id=None, force_new=False):
+        demand = None if force_new else conv.open_demand
+        if demand:
+            # urgência e cancelamento sempre elevam a demanda existente
+            if priority == "urgente" or demand.category == "outro":
+                demand.category = category
+            rank = {"normal": 0, "alta": 1, "urgente": 2}
+            if rank[priority] > rank[demand.priority]:
+                demand.priority = priority
+            demand.summary = summary or demand.summary
+            if appointment_id:
+                demand.appointment_id = appointment_id
+            if demand.status == "aguardando_paciente":
+                demand.status = "em_atendimento"
+        else:
+            demand = WaDemand(conversation_id=conv.id,
+                              patient_id=conv.patient_id, category=category,
+                              priority=priority, summary=summary,
+                              appointment_id=appointment_id)
+            db.add(demand)
+            db.flush()
+        demand.updated_at = _now()
+        return demand
+
+    def wa_next_appointment(conv, appointment_id=None):
+        if appointment_id:
+            a = db.get(Appointment, appointment_id)
+            if a and conv.patient_id and a.patient_id == conv.patient_id:
+                return a
+            if a and not conv.patient_id:
+                return a
+            return None
+        if not conv.patient_id:
+            return None
+        return db.scalar(select(Appointment).where(
+            Appointment.patient_id == conv.patient_id,
+            Appointment.starts_at >= _now() - timedelta(hours=2),
+            Appointment.status.in_(["agendado", "confirmado"])).order_by(
+            Appointment.starts_at))
+
+    def wa_first_name(conv):
+        name = conv.display_name or ""
+        return name.split()[0] if name and not name[0].isdigit() else ""
+
+    def wa_free_slots_hint():
+        """Horários livres básicos: próximos dias úteis, manhã/tarde."""
+        hints, day = [], date.today() + timedelta(days=1)
+        while len(hints) < 3 and day < date.today() + timedelta(days=10):
+            if day.weekday() < 5:
+                for hour in (9, 14):
+                    start = datetime.combine(day, datetime.min.time()).replace(
+                        hour=hour)
+                    busy = db.scalar(select(func.count(Appointment.id)).where(
+                        Appointment.starts_at >= start,
+                        Appointment.starts_at < start + timedelta(minutes=30),
+                        Appointment.status.notin_(["cancelado", "faltou"])))
+                    if not busy:
+                        hints.append(start.strftime("%d/%m às %Hh"))
+                        break
+            day += timedelta(days=1)
+        return hints
+
+    def wa_auto_reply(conv, intent, text, appointment_id=None):
+        """Motor de interação natural (regras pt-BR, com guardrails).
+
+        Retorna o texto de resposta ou None para não responder (humano no
+        comando). Nunca dá diagnóstico/orientação clínica, nunca fecha preço
+        sem avaliação, sempre oferece atendimento humano.
+        """
+        clinic = app.config["CLINIC_NAME"]
+        nome = wa_first_name(conv)
+        ola = f"Olá{', ' + nome if nome else ''}! "
+        humano = " Se preferir, responda *atendente* que chamo nossa equipe."
+
+        if intent == "opt_out":
+            return ("Pronto, você não receberá mais mensagens automáticas "
+                    f"da {clinic}. Se precisar, é só chamar por aqui.")
+        if intent == "urgencia":
+            return (ola + "Sinto muito que você esteja com dor. Já avisei "
+                    "nossa equipe com prioridade e uma pessoa vai te "
+                    "responder por aqui o quanto antes para encaixar um "
+                    "atendimento. Se houver inchaço aumentando rápido, "
+                    "febre, sangramento que não para ou dificuldade para "
+                    "respirar/engolir, procure atendimento de urgência "
+                    "imediatamente (SAMU 192).")
+        if intent == "humano":
+            return (ola + "Claro! Já chamei nossa equipe — uma pessoa "
+                    "continua a conversa por aqui em instantes.")
+        if intent == "confirmar":
+            a = wa_next_appointment(conv, appointment_id)
+            if a:
+                a.status = "confirmado"
+                return (f"Perfeito, presença confirmada para "
+                        f"{a.starts_at:%d/%m às %H:%M} com {a.dentist.name}. "
+                        "Chegue uns 10 minutos antes, por favor. Até lá!")
+            return (ola + "Não encontrei uma consulta próxima no seu nome. "
+                    "Me passa seu nome completo que a recepção confere?" + humano)
+        if intent == "cancelar":
+            a = wa_next_appointment(conv, appointment_id)
+            if a:
+                a.status = "cancelado"
+                return (f"Consulta de {a.starts_at:%d/%m às %H:%M} cancelada, "
+                        "sem problema. Quando quiser remarcar, é só me "
+                        "chamar por aqui que a gente encontra um horário.")
+            return (ola + "Não encontrei uma consulta próxima para cancelar. "
+                    "Me confirma seu nome completo?" + humano)
+        if intent == "remarcar":
+            a = wa_next_appointment(conv, appointment_id)
+            base = (f"Sua consulta está em {a.starts_at:%d/%m às %H:%M}. "
+                    if a else "")
+            hints = wa_free_slots_hint()
+            sug = ("Tenho estes horários livres: " + ", ".join(hints) + ". "
+                   if hints else "")
+            return (ola + base + sug + "Qual dia e período funcionam melhor "
+                    "para você? A recepção confirma a troca por aqui." + humano)
+        if intent == "preco":
+            return (ola + "Consigo te ajudar com isso. O valor fechado "
+                    "depende de uma avaliação (cada caso é um caso), então "
+                    "não passo preço fechado por mensagem para não te "
+                    "passar um número errado. Me conta: qual tratamento "
+                    "você procura? Já deixo registrado e a equipe te "
+                    "responde com os próximos passos e a avaliação." + humano)
+        if intent == "convenio":
+            insurers = app.config["CLINIC_INSURERS"]
+            if insurers:
+                return (ola + f"Trabalhamos com: {insurers}. Me diz qual é "
+                        "o seu convênio e o que você precisa que confiro "
+                        "a cobertura do procedimento." + humano)
+            return (ola + "Atendemos particular e convênio. Me diz qual é "
+                    "o seu convênio que a recepção confirma a cobertura "
+                    "para o que você precisa." + humano)
+        if intent == "agendar":
+            a = wa_next_appointment(conv)
+            if a:
+                return (ola + f"Você já tem consulta em "
+                        f"{a.starts_at:%d/%m às %H:%M} com {a.dentist.name}. "
+                        "Quer manter, remarcar ou agendar outra coisa?")
+            hints = wa_free_slots_hint()
+            sug = ("Horários livres nos próximos dias: " + ", ".join(hints)
+                   + ". " if hints else "")
+            return (ola + "Claro! " + sug + "Me conta o que você precisa "
+                    "(avaliação, limpeza, dor, outro) e qual período "
+                    "prefere, que a recepção fecha o agendamento." + humano)
+        if intent == "endereco_horario":
+            parts = []
+            if app.config["CLINIC_ADDRESS"]:
+                parts.append(f"Estamos em {app.config['CLINIC_ADDRESS']}.")
+            if app.config["CLINIC_HOURS"]:
+                parts.append(f"Funcionamos {app.config['CLINIC_HOURS']}.")
+            if parts:
+                return ola + " ".join(parts) + humano
+            return (ola + "Já confirmo endereço e horários com a recepção "
+                    "para te passar certinho." + humano)
+        if intent == "saudacao":
+            a = wa_next_appointment(conv)
+            extra = (f" Você tem consulta em {a.starts_at:%d/%m às %H:%M} — "
+                     "quer confirmar?" if a else "")
+            return (ola + f"Aqui é da {clinic}. Posso ajudar a agendar, "
+                    "confirmar consulta, tirar dúvida de convênio ou "
+                    "registrar um orçamento." + extra + humano)
+        return (ola + "Recebi sua mensagem e já deixei registrada para a "
+                "equipe. Para eu te ajudar mais rápido: é sobre agendar, "
+                "confirmar consulta, orçamento, convênio ou dor/urgência?"
+                + humano)
+
+    def wa_process_inbound(conv, text, button_id="", wamid=None,
+                           kind="text"):
+        """Registra mensagem recebida, tria e responde. Retorna a mensagem
+        ou None se for duplicada (idempotência por wamid)."""
+        if wamid and db.scalar(select(WaMessage).where(
+                WaMessage.wamid == wamid)):
+            return None
+        intent, appointment_id = classify_intent(text, button_id)
+        msg = WaMessage(conversation_id=conv.id, direction="in", wamid=wamid,
+                        kind=kind, body=text, intent=intent,
+                        status="recebida", appointment_id=appointment_id)
+        db.add(msg)
+        conv.last_inbound_at = _now()
+        conv.last_message_at = _now()
+        db.flush()
+
+        category, priority = INTENTS.get(intent, ("outro", "normal"))
+        summary = (text or kind)[:280]
+        demand = wa_upsert_demand(conv, category, priority, summary,
+                                  appointment_id=appointment_id)
+
+        if intent == "opt_out":
+            conv.opt_out = True
+            demand.status = "resolvida"
+        if intent in ("urgencia", "humano"):
+            conv.automation_paused = True  # humano assume a conversa
+        if intent == "preco":
+            open_opp = [o for o in conv.opportunities
+                        if o.status not in ("aprovado", "perdido")]
+            if not open_opp:
+                db.add(WaOpportunity(conversation_id=conv.id,
+                                     patient_id=conv.patient_id,
+                                     interest=summary,
+                                     status="aguardando_avaliacao"))
+
+        # Com humano no comando, automação só age em confirmação/cancelamento/
+        # opt-out e ack de urgência; o resto fica para a equipe responder.
+        if conv.opt_out and intent != "opt_out":
+            db.commit()
+            return msg
+        paused = conv.automation_paused and intent not in (
+            "confirmar", "cancelar", "opt_out", "urgencia", "humano")
+        if paused:
+            db.commit()
+            return msg
+
+        reply = llm_reply(text, {"intent": intent, "clinic":
+                                 app.config["CLINIC_NAME"]})
+        if not reply:
+            reply = wa_auto_reply(conv, intent, text, appointment_id)
+        if intent == "cancelar":
+            a = wa_next_appointment(conv, appointment_id)
+            # a já foi cancelado em wa_auto_reply; demanda para a recepção
+            wa_upsert_demand(conv, "agendamento", "alta",
+                             "Paciente cancelou pelo WhatsApp: " + summary,
+                             appointment_id=a.id if a else appointment_id,
+                             force_new=False)
+        if reply:
+            wa_send_text(conv, reply, intent=intent,
+                         appointment_id=appointment_id)
+        db.commit()
+        return msg
+
+    def wa_send_confirmation(appt, sent_by=None):
+        """Envia confirmação de presença. Retorna (ok, mensagem)."""
+        patient = appt.patient
+        phone = normalize_phone_br(patient.phone)
+        if not phone:
+            return False, "Paciente sem telefone/WhatsApp cadastrado."
+        if not patient.consent_contact:
+            return False, ("Paciente sem consentimento de contato registrado; "
+                           "confirme o consentimento antes de enviar.")
+        conv = wa_get_conversation(phone, patient.name)
+        if conv.opt_out:
+            db.commit()
+            return False, "Paciente pediu para não receber mensagens (opt-out)."
+        when = appt.starts_at.strftime("%d/%m/%Y às %H:%M")
+        body = (f"Olá, {patient.name.split()[0]}! Aqui é da "
+                f"{app.config['CLINIC_NAME']}. Sua consulta está agendada "
+                f"para {when} com {appt.dentist.name}"
+                + (f" ({appt.procedure})" if appt.procedure else "")
+                + ". Você confirma presença?")
+        sender = wa_sender()
+        try:
+            if conv.in_24h_window or not sender.configured:
+                result = sender.send_buttons(conv.phone, body, [
+                    (f"confirmar:{appt.id}", "Confirmar"),
+                    (f"remarcar:{appt.id}", "Remarcar"),
+                    (f"cancelar:{appt.id}", "Cancelar")])
+                kind = "interactive"
+            elif app.config["WHATSAPP_TEMPLATE_CONFIRMATION"]:
+                result = sender.send_template(
+                    conv.phone, app.config["WHATSAPP_TEMPLATE_CONFIRMATION"],
+                    app.config["WHATSAPP_TEMPLATE_LANG"],
+                    [patient.name.split()[0], when, appt.dentist.name])
+                kind = "template"
+            else:
+                wa_record_out(conv, body, {"status": "pendente", "wamid": None},
+                              kind="template", intent="confirmar",
+                              appointment_id=appt.id, sent_by=sent_by)
+                db.commit()
+                return False, ("Fora da janela de 24h e sem template de "
+                               "confirmação configurado "
+                               "(WHATSAPP_TEMPLATE_CONFIRMATION). Mensagem "
+                               "registrada como pendente.")
+        except Exception as exc:
+            app.logger.warning("WhatsApp confirmação falhou: %s", exc)
+            wa_record_out(conv, body, {"status": "falhou", "wamid": None},
+                          kind="interactive", intent="confirmar",
+                          appointment_id=appt.id, sent_by=sent_by)
+            db.commit()
+            return False, f"Falha no envio pela Cloud API: {exc}"
+        wa_record_out(conv, body, result, kind=kind, intent="confirmar",
+                      appointment_id=appt.id, sent_by=sent_by)
+        appt.confirmation_sent_at = _now()
+        appt.confirmation_channel = "whatsapp"
+        db.commit()
+        modo = " (simulado, sem credenciais Meta)" \
+            if result["status"] == "simulada" else ""
+        return True, f"Confirmação enviada por WhatsApp{modo}."
+
+    def wa_send_pending_confirmations(hours_ahead=48):
+        """Rotina chamável: confirma consultas próximas ainda não confirmadas."""
+        now = _now()
+        appts = db.scalars(select(Appointment).where(
+            Appointment.starts_at >= now,
+            Appointment.starts_at <= now + timedelta(hours=hours_ahead),
+            Appointment.status == "agendado")).all()
+        sent = skipped = 0
+        for a in appts:
+            if (a.confirmation_sent_at and
+                    now - a.confirmation_sent_at < timedelta(hours=20)):
+                skipped += 1
+                continue
+            ok, _msg = wa_send_confirmation(a)
+            sent += 1 if ok else 0
+            skipped += 0 if ok else 1
+        return sent, skipped
+
+    app.extensions["wa_send_pending_confirmations"] = \
+        wa_send_pending_confirmations
+
+    # ---- webhook oficial ----
+    @app.route("/webhooks/whatsapp", methods=["GET"])
+    def whatsapp_webhook_verify():
+        token = app.config["WHATSAPP_VERIFY_TOKEN"]
+        if (request.args.get("hub.mode") == "subscribe" and token and
+                secrets.compare_digest(
+                    request.args.get("hub.verify_token", ""), token)):
+            return request.args.get("hub.challenge", ""), 200
+        abort(403)
+
+    @app.route("/webhooks/whatsapp", methods=["POST"])
+    def whatsapp_webhook():
+        secret = app.config["WHATSAPP_APP_SECRET"]
+        raw = request.get_data(cache=True) or b""
+        if secret:
+            expected = "sha256=" + hmac.new(
+                secret.encode(), raw, hashlib.sha256).hexdigest()
+            if not secrets.compare_digest(
+                    request.headers.get("X-Hub-Signature-256", ""), expected):
+                abort(403)
+        payload = request.get_json(silent=True) or {}
+        for entry in payload.get("entry", []):
+            for change in entry.get("changes", []):
+                value = change.get("value", {})
+                contacts = {c.get("wa_id"): (c.get("profile") or {}).get(
+                    "name", "") for c in value.get("contacts", [])}
+                for st in value.get("statuses", []):
+                    msg = db.scalar(select(WaMessage).where(
+                        WaMessage.wamid == st.get("id")))
+                    if msg:
+                        status_map = {"sent": "enviada", "delivered": "entregue",
+                                      "read": "lida", "failed": "falhou"}
+                        msg.status = status_map.get(st.get("status"),
+                                                    msg.status)
+                for m in value.get("messages", []):
+                    phone = m.get("from", "")
+                    kind = m.get("type", "text")
+                    text, button_id = "", ""
+                    if kind == "text":
+                        text = (m.get("text") or {}).get("body", "")
+                    elif kind == "button":
+                        btn = m.get("button") or {}
+                        text = btn.get("text", "")
+                        button_id = btn.get("payload", "")
+                    elif kind == "interactive":
+                        inter = m.get("interactive") or {}
+                        reply = (inter.get("button_reply") or
+                                 inter.get("list_reply") or {})
+                        text = reply.get("title", "")
+                        button_id = reply.get("id", "")
+                    else:
+                        text = f"[{kind} recebido — ver no WhatsApp Business]"
+                    conv = wa_get_conversation(phone, contacts.get(phone, ""))
+                    wa_process_inbound(conv, text, button_id=button_id,
+                                       wamid=m.get("id"), kind=kind)
+        db.commit()
+        return {"status": "ok"}
+
+    # ---- caixa de entrada / triagem ----
+    @app.route("/whatsapp")
+    @login_required(*WA_ROLES)
+    def whatsapp_inbox():
+        q = request.args.get("q", "").strip()
+        category = request.args.get("categoria", "")
+        convs = db.scalars(select(WaConversation).order_by(
+            WaConversation.last_message_at.desc().nullslast(),
+            WaConversation.id.desc()).limit(200)).all()
+        if q:
+            ql = q.lower()
+            convs = [c for c in convs if ql in c.display_name.lower()
+                     or q in c.phone]
+        if category:
+            convs = [c for c in convs if c.open_demand and
+                     c.open_demand.category == category]
+        return render_template("whatsapp.html", convs=convs, q=q,
+                               category=category,
+                               sender_configured=wa_sender().configured)
+
+    @app.route("/whatsapp/<int:cid>")
+    @login_required(*WA_ROLES)
+    def whatsapp_detail(cid):
+        conv = db.get(WaConversation, cid) or abort(404)
+        dentists = db.scalars(select(User).where(
+            User.active, User.role.in_(["dentista", "admin"])).order_by(
+            User.name)).all()
+        staff = db.scalars(select(User).where(User.active).order_by(
+            User.name)).all()
+        return render_template(
+            "whatsapp_detail.html", conv=conv, dentists=dentists, staff=staff,
+            demand_status=DEMAND_STATUS, opp_status=OPPORTUNITY_STATUS,
+            sender_configured=wa_sender().configured)
+
+    @app.post("/whatsapp/<int:cid>/responder")
+    @login_required(*WA_ROLES)
+    def whatsapp_reply(cid):
+        conv = db.get(WaConversation, cid) or abort(404)
+        body = request.form.get("body", "").strip()
+        if not body:
+            flash("Escreva a mensagem.", "erro")
+        elif conv.opt_out:
+            flash("Paciente em opt-out: não envie mensagens.", "erro")
+        elif wa_sender().configured and not conv.in_24h_window:
+            flash("Fora da janela de 24h: a Meta só aceita template "
+                  "aprovado. Aguarde o paciente chamar ou use um template "
+                  "de confirmação pela agenda.", "erro")
+        else:
+            wa_send_text(conv, body, intent="humano", sent_by=g.user.id)
+            if conv.open_demand:
+                conv.open_demand.status = "em_atendimento"
+                conv.open_demand.assigned_to = g.user.id
+            db.commit()
+            flash("Mensagem registrada" +
+                  ("." if wa_sender().configured
+                   else " (simulada, sem credenciais Meta)."), "ok")
+        return redirect(url_for("whatsapp_detail", cid=cid))
+
+    @app.post("/whatsapp/<int:cid>/triagem")
+    @login_required(*WA_ROLES)
+    def whatsapp_triage(cid):
+        conv = db.get(WaConversation, cid) or abort(404)
+        demand = conv.open_demand or wa_upsert_demand(
+            conv, "outro", "normal", "Demanda aberta manualmente")
+        if request.form.get("category") in CATEGORY_LABELS:
+            demand.category = request.form["category"]
+        if request.form.get("status") in DEMAND_STATUS:
+            demand.status = request.form["status"]
+        if request.form.get("priority") in ("normal", "alta", "urgente"):
+            demand.priority = request.form["priority"]
+        assigned = request.form.get("assigned_to", "")
+        demand.assigned_to = int(assigned) if assigned.isdigit() else None
+        if request.form.get("summary", "").strip():
+            demand.summary = request.form["summary"].strip()
+        demand.updated_at = _now()
+        audit("triagem whatsapp", "wa_demand", demand.id)
+        db.commit()
+        flash("Triagem atualizada.", "ok")
+        return redirect(url_for("whatsapp_detail", cid=cid))
+
+    @app.post("/whatsapp/<int:cid>/automacao")
+    @login_required(*WA_ROLES)
+    def whatsapp_automation(cid):
+        conv = db.get(WaConversation, cid) or abort(404)
+        conv.automation_paused = request.form.get("paused") == "1"
+        db.commit()
+        flash("Automação pausada nesta conversa (humano no comando)."
+              if conv.automation_paused else "Automação retomada.", "ok")
+        return redirect(url_for("whatsapp_detail", cid=cid))
+
+    @app.post("/whatsapp/<int:cid>/oportunidade")
+    @login_required(*WA_ROLES)
+    def whatsapp_opportunity(cid):
+        conv = db.get(WaConversation, cid) or abort(404)
+        try:
+            estimated = parse_money(request.form.get("estimated", "")) or None
+            follow = request.form.get("follow_up_date", "")
+            follow_date = date.fromisoformat(follow) if follow else None
+        except ValueError:
+            flash("Valor ou data inválidos.", "erro")
+            return redirect(url_for("whatsapp_detail", cid=cid))
+        opp = WaOpportunity(
+            conversation_id=conv.id, patient_id=conv.patient_id,
+            interest=request.form.get("interest", "").strip() or
+            "Interesse via WhatsApp",
+            status="aguardando_avaliacao", estimated_cents=estimated,
+            follow_up_date=follow_date,
+            notes=request.form.get("notes", "").strip())
+        db.add(opp)
+        db.flush()
+        audit("oportunidade whatsapp", "wa_opportunity", opp.id)
+        db.commit()
+        flash("Oportunidade de orçamento registrada.", "ok")
+        return redirect(url_for("whatsapp_detail", cid=cid))
+
+    @app.post("/whatsapp/oportunidade/<int:oid>/status")
+    @login_required(*WA_ROLES)
+    def whatsapp_opportunity_status(oid):
+        opp = db.get(WaOpportunity, oid) or abort(404)
+        if request.form.get("status") in OPPORTUNITY_STATUS:
+            opp.status = request.form["status"]
+            opp.updated_at = _now()
+            db.commit()
+        return redirect(url_for("whatsapp_detail", cid=opp.conversation_id))
+
+    @app.post("/whatsapp/<int:cid>/paciente")
+    @login_required("admin", "recepcao")
+    def whatsapp_create_patient(cid):
+        conv = db.get(WaConversation, cid) or abort(404)
+        if conv.patient_id:
+            flash("Conversa já vinculada a um paciente.", "erro")
+        else:
+            name = request.form.get("name", "").strip() or conv.contact_name
+            if len(name) < 3:
+                flash("Informe o nome do paciente.", "erro")
+                return redirect(url_for("whatsapp_detail", cid=cid))
+            p = Patient(name=name, phone=conv.phone, consent_contact=True,
+                        consent_at=_now())
+            db.add(p)
+            db.flush()
+            conv.patient_id = p.id
+            for d in conv.demands:
+                d.patient_id = p.id
+            for o in conv.opportunities:
+                o.patient_id = p.id
+            audit("criar paciente via whatsapp", "patient", p.id)
+            db.commit()
+            flash("Paciente criado e vinculado à conversa.", "ok")
+        return redirect(url_for("whatsapp_detail", cid=cid))
+
+    @app.post("/whatsapp/<int:cid>/agendar")
+    @login_required("admin", "recepcao", "dentista")
+    def whatsapp_schedule(cid):
+        conv = db.get(WaConversation, cid) or abort(404)
+        if not conv.patient_id:
+            flash("Vincule/crie o paciente antes de agendar.", "erro")
+            return redirect(url_for("whatsapp_detail", cid=cid))
+        try:
+            starts = datetime.fromisoformat(request.form["starts_at"])
+            dentist_id = int(request.form["dentist_id"])
+            duration = max(5, min(480, int(
+                request.form.get("duration_min", 30))))
+        except (KeyError, ValueError):
+            flash("Dados do agendamento inválidos.", "erro")
+            return redirect(url_for("whatsapp_detail", cid=cid))
+        if not db.get(User, dentist_id):
+            flash("Dentista não encontrado.", "erro")
+            return redirect(url_for("whatsapp_detail", cid=cid))
+        appt = Appointment(patient_id=conv.patient_id, dentist_id=dentist_id,
+                           starts_at=starts, duration_min=duration,
+                           procedure=request.form.get("procedure", "").strip(),
+                           notes="Agendado a partir do WhatsApp")
+        db.add(appt)
+        db.flush()
+        if conv.open_demand:
+            conv.open_demand.appointment_id = appt.id
+            conv.open_demand.status = "resolvida"
+        audit("agendar via whatsapp", "appointment", appt.id)
+        db.commit()
+        flash(f"Agendado para {starts:%d/%m às %H:%M}.", "ok")
+        return redirect(url_for("agenda", dia=starts.date().isoformat()))
+
+    @app.post("/agenda/<int:aid>/confirmacao-whatsapp")
+    @login_required("admin", "recepcao")
+    def appointment_whatsapp_confirmation(aid):
+        a = db.get(Appointment, aid) or abort(404)
+        ok, message = wa_send_confirmation(a, sent_by=g.user.id)
+        flash(message, "ok" if ok else "erro")
+        return redirect(request.form.get("back") or url_for(
+            "agenda", dia=a.starts_at.date().isoformat()))
+
+    @app.post("/whatsapp/confirmacoes/enviar")
+    @login_required("admin", "recepcao")
+    def whatsapp_send_confirmations():
+        sent, skipped = wa_send_pending_confirmations()
+        flash(f"Confirmações WhatsApp: {sent} enviada(s), "
+              f"{skipped} ignorada(s) (sem consentimento/telefone, já "
+              "enviada ou fora da janela sem template).", "ok")
+        return redirect(url_for("whatsapp_inbox"))
+
     @app.get("/saude")
     def health():
         return {"status": "ok"}
@@ -825,4 +1593,13 @@ def create_app(db_url=None):
 app = create_app()
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
+    import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "confirmacoes-whatsapp":
+        # Rotina para cron no servidor:
+        # docker compose exec app python app.py confirmacoes-whatsapp
+        with app.app_context():
+            sent, skipped = app.extensions[
+                "wa_send_pending_confirmations"]()
+            print(f"confirmacoes whatsapp: enviadas={sent} ignoradas={skipped}")
+    else:
+        app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))

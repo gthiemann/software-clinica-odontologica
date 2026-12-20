@@ -1,0 +1,134 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ conv.display_name }} <span class="mutado">{{ conv.phone }}</span></h1>
+<p>
+  <a class="botao" href="{{ url_for('whatsapp_inbox') }}">← caixa de entrada</a>
+  {% if conv.patient %}<a class="botao" href="{{ url_for('patient_detail', pid=conv.patient_id) }}">ficha do paciente</a>{% endif %}
+  {% if conv.in_24h_window %}<span class="status confirmado">janela de 24h aberta</span>
+  {% else %}<span class="status cancelado">fora da janela de 24h — só template aprovado</span>{% endif %}
+  {% if conv.opt_out %}<span class="status cancelado">opt-out</span>{% endif %}
+  {% if conv.automation_paused %}<span class="status">humano no comando</span>{% endif %}
+  {% if not sender_configured %}<span class="status">envio simulado</span>{% endif %}
+</p>
+
+<section class="cartao conversa">
+  {% for m in conv.messages %}
+  <div class="bolha {{ m.direction }}">
+    <div>{{ m.body }}</div>
+    <div class="mutado">{{ 'Paciente' if m.direction=='in' else (m.sender.name if m.sender else 'Automação') }}
+      · {{ m.created_at.strftime('%d/%m %H:%M') }} · {{ m.status }}
+      {% if m.intent %}· {{ m.intent }}{% endif %}</div>
+  </div>
+  {% else %}<p>Sem mensagens.</p>{% endfor %}
+</section>
+
+<section class="cartao">
+  <h2>Responder como equipe</h2>
+  <form method="post" action="{{ url_for('whatsapp_reply', cid=conv.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <textarea name="body" placeholder="Mensagem para o paciente…" required></textarea>
+    <button class="primario" type="submit">Enviar pelo WhatsApp</button>
+  </form>
+  <form method="post" action="{{ url_for('whatsapp_automation', cid=conv.id) }}" style="margin-top:.6rem">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    {% if conv.automation_paused %}
+    <input type="hidden" name="paused" value="0"><button type="submit">Retomar automação</button>
+    {% else %}
+    <input type="hidden" name="paused" value="1"><button type="submit">Pausar automação (assumir conversa)</button>
+    {% endif %}
+  </form>
+</section>
+
+<section class="cartao">
+  <h2>Triagem da demanda</h2>
+  {% set d = conv.open_demand %}
+  <form method="post" action="{{ url_for('whatsapp_triage', cid=conv.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Categoria
+        <select name="category">
+          {% for key, label in category_labels.items() %}
+          <option value="{{ key }}" {% if d and d.category==key %}selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select></label>
+      <label>Status
+        <select name="status">
+          {% for s in demand_status %}
+          <option value="{{ s }}" {% if d and d.status==s %}selected{% endif %}>{{ s.replace('_',' ') }}</option>
+          {% endfor %}
+        </select></label>
+      <label>Prioridade
+        <select name="priority">
+          {% for p in ['normal','alta','urgente'] %}
+          <option value="{{ p }}" {% if d and d.priority==p %}selected{% endif %}>{{ p }}</option>
+          {% endfor %}
+        </select></label>
+      <label>Responsável
+        <select name="assigned_to">
+          <option value="">— ninguém —</option>
+          {% for u in staff %}
+          <option value="{{ u.id }}" {% if d and d.assigned_to==u.id %}selected{% endif %}>{{ u.name }}</option>
+          {% endfor %}
+        </select></label>
+    </div>
+    <label>Resumo <input name="summary" value="{{ d.summary if d else '' }}"></label>
+    <button class="primario" type="submit">Salvar triagem</button>
+  </form>
+  {% if conv.demands %}
+  <p class="mutado">Histórico: {% for d in conv.demands %}{{ category_labels[d.category] }}/{{ d.status.replace('_',' ') }} ({{ d.created_at.strftime('%d/%m') }}){% if not loop.last %} · {% endif %}{% endfor %}</p>
+  {% endif %}
+</section>
+
+<section class="cartao">
+  <h2>Oportunidades de orçamento</h2>
+  {% for o in conv.opportunities %}
+  <form class="inline" method="post" action="{{ url_for('whatsapp_opportunity_status', oid=o.id) }}" style="display:flex;gap:.5rem;align-items:center;margin:.3rem 0">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <span style="flex:1"><strong>{{ o.interest }}</strong>
+      {% if o.estimated_cents %}· estimado {{ fmt_money(o.estimated_cents) }}{% endif %}
+      {% if o.follow_up_date %}· follow-up {{ o.follow_up_date.strftime('%d/%m/%Y') }}{% endif %}
+      <br><span class="mutado">{{ o.notes }}</span></span>
+    <select name="status">
+      {% for s in opp_status %}<option value="{{ s }}" {% if o.status==s %}selected{% endif %}>{{ s.replace('_',' ') }}</option>{% endfor %}
+    </select>
+    <button type="submit">OK</button>
+  </form>
+  {% else %}<p>Nenhuma oportunidade registrada.</p>{% endfor %}
+  <form method="post" action="{{ url_for('whatsapp_opportunity', cid=conv.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Interesse/procedimento <input name="interest" placeholder="Implante, aparelho, clareamento…"></label>
+      <label>Valor estimado (opcional) <input name="estimated" placeholder="0,00"></label>
+      <label>Follow-up <input name="follow_up_date" type="date"></label>
+    </div>
+    <label>Observações <input name="notes"></label>
+    <button type="submit">Registrar oportunidade</button>
+    <span class="mutado">Preço fechado só após avaliação.</span>
+  </form>
+</section>
+
+<section class="cartao">
+  <h2>Agendar a partir da conversa</h2>
+  {% if not conv.patient_id %}
+  <form method="post" action="{{ url_for('whatsapp_create_patient', cid=conv.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Nome do paciente <input name="name" value="{{ conv.contact_name }}"></label>
+    <button type="submit">Criar paciente e vincular</button>
+  </form>
+  {% else %}
+  <form method="post" action="{{ url_for('whatsapp_schedule', cid=conv.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Dentista
+        <select name="dentist_id" required>
+          {% for d in dentists %}<option value="{{ d.id }}">{{ d.name }}</option>{% endfor %}
+        </select></label>
+      <label>Data e hora <input name="starts_at" type="datetime-local" required></label>
+      <label>Duração (min) <input name="duration_min" type="number" value="30" min="5" max="480"></label>
+      <label>Procedimento <input name="procedure" placeholder="Avaliação…"></label>
+    </div>
+    <button class="primario" type="submit">Agendar</button>
+  </form>
+  {% endif %}
+</section>
+{% endblock %}
