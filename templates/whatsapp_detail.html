@@ -4,7 +4,8 @@
 <p>
   <a class="botao" href="{{ url_for('whatsapp_inbox') }}">← caixa de entrada</a>
   {% if conv.patient %}<a class="botao" href="{{ url_for('patient_detail', pid=conv.patient_id) }}">ficha do paciente</a>{% endif %}
-  {% if conv.in_24h_window %}<span class="status confirmado">janela de 24h aberta</span>
+  {% if wa_mode == 'qr' %}<span class="status">via QR (sem janela de 24h)</span>
+  {% elif conv.in_24h_window %}<span class="status confirmado">janela de 24h aberta</span>
   {% else %}<span class="status cancelado">fora da janela de 24h — só template aprovado</span>{% endif %}
   {% if conv.opt_out %}<span class="status cancelado">opt-out</span>{% endif %}
   {% if conv.automation_paused %}<span class="status">humano no comando</span>{% endif %}

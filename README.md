@@ -154,6 +154,29 @@ docker compose logs -f app
 | `WHATSAPP_TEMPLATE_LANG` | idioma do template (padrão `pt_BR`) |
 | `WHATSAPP_LLM_ENABLED/API_KEY` | LLM opcional nas respostas (desligado) |
 
+## WhatsApp por QR Code (teste, sem a Meta)
+
+Alternativa para testar sem a Cloud API: o contêiner `wa-gateway`
+(`whatsapp_gateway/`, Node + Baileys, a mesma base do bot da manutenção)
+conecta o número como **dispositivo vinculado**, como o WhatsApp Web.
+
+1. No `.env`: `WHATSAPP_GATEWAY_TOKEN=$(openssl rand -hex 32)` e
+   `docker compose up -d --build`.
+2. Entre como admin → **WhatsApp → Conectar por QR Code** (ou
+   `/whatsapp/conexao`) e leia o QR no celular do número
+   (Dispositivos conectados → Conectar dispositivo). Também dá para
+   conectar por código.
+3. Só **conversas individuais** são tratadas (grupos ficam com o
+   celular/outros bots). Com `WHATSAPP_QR_ONLY_PATIENTS=1` (padrão), só
+   quem já está cadastrado como paciente é atendido; o resto é ignorado
+   e não fica gravado.
+4. Sem janela de 24h nem templates: a confirmação vai como texto e o
+   paciente responde CONFIRMAR, REMARCAR ou CANCELAR.
+
+Não é a API oficial: uso para teste. Envio automático em volume por esse
+caminho pode levar a bloqueio do número. Com `WHATSAPP_TOKEN` e
+`WHATSAPP_PHONE_NUMBER_ID` preenchidos, a Cloud API tem prioridade.
+
 ## WhatsApp oficial — o que providenciar na Meta
 
 Pré-requisitos (conta do Guilherme; **nenhum token/senha vai para o

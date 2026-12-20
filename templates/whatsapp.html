@@ -1,10 +1,14 @@
 {% extends "base.html" %}
 {% block content %}
 <h1>WhatsApp — caixa de entrada e triagem</h1>
-{% if not sender_configured %}
+{% if wa_mode == 'qr' %}
+<div class="alerta ok">Envio pelo número conectado por QR (dispositivo vinculado, não é a API oficial).
+{% if user.role == 'admin' %}<a href="{{ url_for('whatsapp_connection') }}">Ver conexão / QR Code</a>{% endif %}</div>
+{% elif not sender_configured %}
 <div class="alerta erro">Modo simulado: credenciais da Meta não configuradas
 (<code>WHATSAPP_TOKEN</code>/<code>WHATSAPP_PHONE_NUMBER_ID</code> no .env).
-Mensagens são registradas, mas nada é enviado de verdade.</div>
+Mensagens são registradas, mas nada é enviado de verdade.
+{% if user.role == 'admin' %}<a href="{{ url_for('whatsapp_connection') }}">Conectar por QR Code</a>{% endif %}</div>
 {% endif %}
 <section class="cartao">
   <form method="get" class="busca">

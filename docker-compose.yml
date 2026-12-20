@@ -47,11 +47,29 @@ services:
       WHATSAPP_TEMPLATE_LANG: ${WHATSAPP_TEMPLATE_LANG:-pt_BR}
       WHATSAPP_LLM_ENABLED: ${WHATSAPP_LLM_ENABLED:-0}
       WHATSAPP_LLM_API_KEY: ${WHATSAPP_LLM_API_KEY:-}
+      # Conexão por QR (gateway abaixo). Sem token: modo simulado.
+      WHATSAPP_GATEWAY_URL: ${WHATSAPP_GATEWAY_URL:-http://wa-gateway:3000}
+      WHATSAPP_GATEWAY_TOKEN: ${WHATSAPP_GATEWAY_TOKEN:-}
+      WHATSAPP_QR_ONLY_PATIENTS: ${WHATSAPP_QR_ONLY_PATIENTS:-1}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_NAME: ${ADMIN_NAME:-Administrador}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
     ports:
       - "127.0.0.1:${APP_PORT:-8087}:8000"
 
+  # WhatsApp por QR Code (dispositivo vinculado, Baileys), igual ao bot da
+  # manutenção. Sem porta publicada: só o app fala com ele. Sessão no volume.
+  wa-gateway:
+    build: ./whatsapp_gateway
+    restart: unless-stopped
+    mem_limit: 300m
+    environment:
+      TZ: America/Sao_Paulo
+      GW_TOKEN: ${WHATSAPP_GATEWAY_TOKEN:-}
+      APP_URL: http://app:8000
+    volumes:
+      - wa_sessao:/gw/dados
+
 volumes:
   clinica_db:
+  wa_sessao:
