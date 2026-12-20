@@ -314,6 +314,15 @@ def parse_money(value):
     return cents
 
 
+def local_path(url):
+    """Só aceita caminho interno ("/x"); recusa "//host", "/\\host" e URLs
+    absolutas, que viram redirecionamento para outro site."""
+    url = url or ""
+    if url.startswith("/") and not url.startswith("//") and "\\" not in url:
+        return url
+    return None
+
+
 def fmt_money(cents):
     cents = int(cents or 0)
     return f"R$ {cents // 100:,}".replace(",", ".") + f",{abs(cents) % 100:02d}"
@@ -384,6 +393,11 @@ def create_app(db_url=None):
                     password_hash=generate_password_hash(admin_pw)))
         db.commit()
     db.remove()
+    # O gunicorn roda com --preload: este bloco (tabelas + admin) executa uma
+    # vez só, no processo mestre, antes de criar os workers. Sem isso os
+    # workers criavam as tabelas ao mesmo tempo e um caía no 1º boot. Fecha as
+    # conexões do mestre para nenhum worker herdar um socket compartilhado.
+    engine.dispose()
 
     login_attempts = {}
 
@@ -452,8 +466,8 @@ def create_app(db_url=None):
                 session["csrf"] = secrets.token_urlsafe(32)
                 session.permanent = True
                 login_attempts.pop(username, None)
-                nxt = request.args.get("next", "")
-                return redirect(nxt if nxt.startswith("/") else url_for("dashboard"))
+                return redirect(local_path(request.args.get("next"))
+                                or url_for("dashboard"))
             tries.append(now)
             login_attempts[username] = tries
             flash("Usuário ou senha inválidos.", "erro")
@@ -726,7 +740,7 @@ def create_app(db_url=None):
             audit(f"agendamento {status}", "appointment", a.id)
             db.commit()
             flash("Status atualizado.", "ok")
-        return redirect(request.form.get("back") or url_for(
+        return redirect(local_path(request.form.get("back")) or url_for(
             "agenda", dia=a.starts_at.date().isoformat()))
 
     # ---------------- orçamentos ----------------
