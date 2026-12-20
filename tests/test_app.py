@@ -171,3 +171,18 @@ def test_permissoes_e_csrf(tmp_path):
     assert c.get("/usuarios").status_code == 403
     # POST sem CSRF é rejeitado
     assert c.post("/pacientes/novo", data={"name": "Sem Token"}).status_code == 400
+
+
+def test_redirecionamento_so_interno(tmp_path):
+    c = make_client(tmp_path)
+    # o "next" do login não pode levar para outro site
+    for externo in ("//exemplo.com", "/\\exemplo.com", "https://exemplo.com"):
+        r = c.post(f"/login?next={externo}", data={
+            "csrf": csrf(c), "username": "admin",
+            "password": "senha-admin-teste"})
+        assert r.status_code == 302
+        assert "exemplo.com" not in r.headers["Location"]
+        c.post("/logout", data={"csrf": token(c)})
+    r = c.post("/login?next=/pacientes", data={
+        "csrf": csrf(c), "username": "admin", "password": "senha-admin-teste"})
+    assert r.headers["Location"].endswith("/pacientes")
