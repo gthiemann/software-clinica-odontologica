@@ -3,6 +3,11 @@
 <h1>Prontuário — {{ p.name }} {% if p.alerts %}⚠️{% endif %}</h1>
 <p><a href="{{ url_for('patient_detail', pid=p.id) }}">← voltar ao cadastro</a></p>
 {% if p.alerts %}<div class="alerta erro">⚠️ {{ p.alerts }}</div>{% endif %}
+<nav class="abas">
+  <a class="ativa" href="{{ url_for('patient_record', pid=p.id) }}">Prontuário</a>
+  <a href="{{ url_for('odontogram', pid=p.id) }}">Odontograma{% if odonto_planned %} ({{ odonto_planned }} planejado{{ 's' if odonto_planned != 1 }}){% endif %}</a>
+  <a href="#anexos">Anexos ({{ attachments|length }})</a>
+</nav>
 <section class="cartao" id="prontuario">
   <h3>Anamnese{% if p.anamnesis_updated_at %} <span class="mutado">(atualizada em {{ p.anamnesis_updated_at|localtime }})</span>{% endif %}</h3>
   <form method="post" action="{{ url_for('patient_anamnesis', pid=p.id) }}">
@@ -14,7 +19,8 @@
   <form method="post" action="{{ url_for('evolution_new', pid=p.id) }}">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <div class="linha">
-      <label>Dente/face (FDI) <input name="tooth" placeholder="36 oclusal"></label>
+      <label>Dente/face (FDI) <input name="tooth" list="dentes-fdi" placeholder="36 oclusal"></label>
+      <datalist id="dentes-fdi">{% for t in fdi_teeth %}<option value="{{ t }}">{% endfor %}</datalist>
       <label>Procedimento <input name="procedure" placeholder="Restauração resina"></label>
     </div>
     <label>Evolução <textarea name="notes" placeholder="O que foi feito, materiais, orientações…"></textarea></label>
@@ -22,11 +28,79 @@
   </form>
   <h3>Evoluções</h3>
   {% if evolutions %}
-  <table><tr><th>Data</th><th>Dentista</th><th>Dente</th><th>Procedimento</th><th>Evolução</th></tr>
+  <table><tr><th>Data</th><th>Dentista</th><th>Dente</th><th>Procedimento</th><th>Evolução</th><th></th></tr>
   {% for e in evolutions %}
   <tr><td>{{ e.created_at|localtime }}</td><td>{{ e.dentist.name }}</td>
-  <td>{{ e.tooth }}</td><td>{{ e.procedure }}</td><td>{{ e.notes }}</td></tr>
+  <td>{% if e.tooth in fdi_teeth %}<a href="{{ url_for('odontogram', pid=p.id, dente=e.tooth) }}">{{ e.tooth }}</a>{% else %}{{ e.tooth }}{% endif %}</td>
+  <td>{{ e.procedure }}</td><td>{{ e.notes }}</td>
+  <td><a href="{{ url_for('patient_record', pid=p.id, evolucao=e.id) }}#anexos">anexar arquivo</a></td></tr>
   {% endfor %}</table>
   {% else %}<p>Nenhuma evolução registrada.</p>{% endif %}
+</section>
+
+<section class="cartao" id="anexos">
+  <h3>Anexos do prontuário</h3>
+  <p class="mutado">Foto, radiografia, documento ou exame — JPG, PNG, WebP, PDF ou
+  DICOM (.dcm), até {{ attachment_max_mb }} MB por arquivo. Acesso só para
+  dentista/admin; exclusão é lógica e auditada.</p>
+  <form method="post" enctype="multipart/form-data"
+        action="{{ url_for('attachment_new', pid=p.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Arquivo <input type="file" name="arquivo" required
+             accept=".jpg,.jpeg,.png,.webp,.pdf,.dcm,.dicom,image/jpeg,image/png,image/webp,application/pdf"></label>
+      <label>Categoria
+        <select name="category">
+          {% for key, label in attachment_categories.items() %}
+          <option value="{{ key }}">{{ label }}</option>
+          {% endfor %}
+        </select></label>
+      <label>Dente (FDI, opcional) <input name="tooth" list="dentes-fdi" placeholder="36"></label>
+    </div>
+    <div class="linha">
+      <label>Descrição <input name="description" placeholder="Ex.: periapical 36, foto inicial"></label>
+      <label>Vincular à evolução (opcional)
+        <select name="evolution_id">
+          <option value="">— nenhuma —</option>
+          {% for e in evolutions %}
+          <option value="{{ e.id }}" {% if selected_evolution == e.id %}selected{% endif %}>
+            {{ e.created_at|localtime }} · {{ e.procedure or e.notes[:40] }}{% if e.tooth %} · dente {{ e.tooth }}{% endif %}</option>
+          {% endfor %}
+        </select></label>
+    </div>
+    <button class="primario" type="submit">Enviar anexo</button>
+  </form>
+  {% if attachments %}
+  <div class="anexos-grade">
+    {% for a in attachments %}
+    <article class="anexo">
+      {% if a.is_image %}
+      <a href="{{ url_for('attachment_file', pid=p.id, aid=a.id) }}" target="_blank" rel="noopener">
+        <img src="{{ url_for('attachment_file', pid=p.id, aid=a.id, thumb=1) }}"
+             alt="{{ a.description or a.original_name }}" loading="lazy"></a>
+      {% else %}
+      <a class="anexo-icone" href="{{ url_for('attachment_file', pid=p.id, aid=a.id) }}"
+         target="_blank" rel="noopener">{{ 'DICOM' if a.content_type == 'application/dicom' else 'PDF' }}</a>
+      {% endif %}
+      <p><strong>{{ a.category_label }}</strong>{% if a.tooth %} · dente {{ a.tooth }}{% endif %}<br>
+      {{ a.description or a.original_name }}<br>
+      <span class="mutado">{{ a.original_name }} · {{ (a.size_bytes / 1024)|round(1) }} KB ·
+      {{ a.created_at|localtime }}{% if a.uploader %} · {{ a.uploader.name }}{% endif %}<br>
+      SHA-256 {{ a.sha256[:12] }}…</span></p>
+      <p>
+        <a href="{{ url_for('attachment_file', pid=p.id, aid=a.id) }}" target="_blank" rel="noopener">abrir</a> ·
+        <a href="{{ url_for('attachment_file', pid=p.id, aid=a.id, download=1) }}">baixar</a>
+      </p>
+      <form method="post" class="inline"
+            action="{{ url_for('attachment_delete', pid=p.id, aid=a.id) }}"
+            onsubmit="return confirm('Excluir este anexo da lista? A exclusão é lógica e auditada.')">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input name="reason" placeholder="motivo" size="10">
+        <button type="submit">Excluir</button>
+      </form>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}<p>Nenhum anexo ainda.</p>{% endif %}
 </section>
 {% endblock %}

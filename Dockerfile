@@ -11,6 +11,10 @@ COPY templates ./templates
 COPY static ./static
 
 RUN useradd --system --no-create-home clinica
+# Anexos do prontuário (Bloco 5): no Compose esta pasta é o volume
+# clinica_anexos. Criar com o dono certo faz o volume novo nascer
+# gravável pelo usuário do app. NUNCA servir esta pasta como static.
+RUN mkdir -p /app/dados/anexos && chown -R clinica /app/dados
 USER clinica
 
 EXPOSE 8000

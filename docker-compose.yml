@@ -94,11 +94,21 @@ services:
       CRM_WAITLIST_OFFER_HOURS: ${CRM_WAITLIST_OFFER_HOURS:-4}
       CRM_WAITLIST_OFFER_LIMIT: ${CRM_WAITLIST_OFFER_LIMIT:-3}
       WHATSAPP_TEMPLATE_RECALL: ${WHATSAPP_TEMPLATE_RECALL:-}
+      # Bloco 5 — anexos do prontuário (volume clinica_anexos abaixo).
+      # BACKUP: este volume precisa de backup junto ao banco — a
+      # exportação CSV traz só os metadados (com SHA-256), não os
+      # arquivos. Ver README, seção "Clínico (Bloco 5)".
+      ATTACHMENTS_DIR: ${ATTACHMENTS_DIR:-/app/dados/anexos}
+      ATTACHMENT_MAX_MB: ${ATTACHMENT_MAX_MB:-20}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_NAME: ${ADMIN_NAME:-Administrador}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
     ports:
       - "127.0.0.1:${APP_PORT:-8087}:8000"
+    volumes:
+      # Fotos/radiografias/PDFs do prontuário (Bloco 5). Fora de
+      # static/, sem porta pública: só a rota autenticada serve.
+      - clinica_anexos:/app/dados/anexos
 
   # WhatsApp por QR Code (dispositivo vinculado, Baileys), igual ao bot da
   # manutenção. Sem porta publicada: só o app fala com ele. Sessão no volume.
@@ -116,3 +126,5 @@ services:
 volumes:
   clinica_db:
   wa_sessao:
+  # Anexos do prontuário — incluir no backup junto ao clinica_db.
+  clinica_anexos:

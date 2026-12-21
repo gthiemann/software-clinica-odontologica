@@ -151,6 +151,241 @@ class Evolution(Base):
     dentist = relationship("User")
 
 
+# ---------------- Bloco 5: odontograma e anexos ----------------
+# Notação FDI. Permanente: quadrantes 1-4, dentes 1-8. Decídua:
+# quadrantes 5-8, dentes 1-5.
+FDI_PERMANENT = [f"{q}{d}" for q in (1, 2, 3, 4) for d in range(1, 9)]
+FDI_DECIDUOUS = [f"{q}{d}" for q in (5, 6, 7, 8) for d in range(1, 6)]
+FDI_ALL = set(FDI_PERMANENT + FDI_DECIDUOUS)
+# Linhas do desenho (vista de frente para o paciente: o lado direito
+# dele aparece à esquerda da tela).
+ODONTO_ROWS = {
+    "permanente": [
+        [str(n) for n in range(18, 10, -1)] + [str(n) for n in range(21, 29)],
+        [str(n) for n in range(48, 40, -1)] + [str(n) for n in range(31, 39)],
+    ],
+    "decidua": [
+        [str(n) for n in range(55, 50, -1)] + [str(n) for n in range(61, 66)],
+        [str(n) for n in range(85, 80, -1)] + [str(n) for n in range(71, 76)],
+    ],
+}
+# Faces: V vestibular, L lingual/palatina, M mesial, D distal,
+# O oclusal, I incisal.
+TOOTH_FACES = {"V": "Vestibular", "L": "Lingual/palatina", "M": "Mesial",
+               "D": "Distal", "O": "Oclusal", "I": "Incisal"}
+# Condição -> (rótulo, cor do desenho). A cor é só apresentação; o
+# registro guarda a chave.
+TOOTH_CONDITIONS = {
+    "higido": ("Hígido", "#ffffff"),
+    "carie": ("Cárie", "#e5484d"),
+    "restauracao": ("Restauração", "#3e7cb1"),
+    "selante": ("Selante", "#7fb069"),
+    "fratura": ("Fratura", "#9c6644"),
+    "endodontia": ("Endodontia (canal tratado)", "#c04df9"),
+    "coroa": ("Coroa", "#e0a800"),
+    "protese": ("Prótese", "#17a2b8"),
+    "implante": ("Implante", "#6c5ce7"),
+    "ausente": ("Ausente", "#adb5bd"),
+    "extracao_indicada": ("Extração indicada", "#fd7e14"),
+    "resto_radicular": ("Resto radicular", "#868e96"),
+    "incluso": ("Incluso/impactado", "#f2c9e0"),
+    "outro": ("Outro (ver observação)", "#ced4da"),
+}
+# Etapa do registro: "atual" = condição observada; "planejado" =
+# procedimento a fazer (não muda o estado atual); "executado" =
+# procedimento feito (passa a ser o estado atual).
+ODONTO_STAGES = {"atual": "Condição atual", "planejado": "Planejado",
+                 "executado": "Executado"}
+ATTACHMENT_CATEGORIES = {"foto": "Foto", "radiografia": "Radiografia",
+                         "documento": "Documento", "exame": "Exame",
+                         "outro": "Outro"}
+# Extensão aceita -> (tipo detectado pelos magic bytes, content-type).
+ATTACHMENT_TYPES = {
+    ".jpg": ("jpeg", "image/jpeg"), ".jpeg": ("jpeg", "image/jpeg"),
+    ".png": ("png", "image/png"), ".webp": ("webp", "image/webp"),
+    ".pdf": ("pdf", "application/pdf"),
+    ".dcm": ("dicom", "application/dicom"),
+    ".dicom": ("dicom", "application/dicom"),
+}
+ATTACHMENT_CANONICAL_EXT = {"jpeg": ".jpg", "png": ".png", "webp": ".webp",
+                            "pdf": ".pdf", "dicom": ".dcm"}
+
+
+class OdontogramEntry(Base):
+    """Um lançamento do odontograma (histórico é a fonte da verdade).
+
+    O estado atual de cada dente/face é derivado do lançamento mais
+    recente não anulado com etapa atual/executado (ver
+    odontogram_state). Correção = anular com motivo e lançar de novo;
+    nada é apagado nem editado no lugar.
+    """
+    __tablename__ = "odontogram_entries"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"),
+                                            index=True)
+    tooth: Mapped[str] = mapped_column(String(2), index=True)
+    # Faces separadas por vírgula (ex.: "O,V"); vazio = dente inteiro.
+    faces: Mapped[str] = mapped_column(String(20), default="")
+    condition: Mapped[str] = mapped_column(String(30), default="higido")
+    stage: Mapped[str] = mapped_column(String(20), default="atual")
+    procedure: Mapped[str] = mapped_column(String(200), default="")
+    budget_id: Mapped[int] = mapped_column(ForeignKey("budgets.id"),
+                                           nullable=True)
+    evolution_id: Mapped[int] = mapped_column(ForeignKey("evolutions.id"),
+                                              nullable=True)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    voided_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    voided_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                           nullable=True)
+    void_reason: Mapped[str] = mapped_column(String(255), default="")
+    patient = relationship("Patient")
+    budget = relationship("Budget")
+    evolution = relationship("Evolution")
+    author = relationship("User", foreign_keys=[created_by])
+    voider = relationship("User", foreign_keys=[voided_by])
+
+    @property
+    def face_list(self):
+        return [f for f in (self.faces or "").split(",") if f]
+
+    @property
+    def condition_label(self):
+        return TOOTH_CONDITIONS.get(self.condition, (self.condition, ""))[0]
+
+    @property
+    def stage_label(self):
+        return ODONTO_STAGES.get(self.stage, self.stage)
+
+
+class PatientAttachment(Base):
+    """Anexo do prontuário (foto/radiografia/PDF/DICOM).
+
+    O binário fica fora de static/, em ATTACHMENTS_DIR, com nome
+    aleatório (stored_name) — nunca URL pública/adivinhável; o acesso
+    é sempre pela rota autenticada. Exclusão é lógica: o arquivo
+    permanece no disco para eventual recuperação/auditoria e a purga
+    definitiva é manual, fora do sistema.
+    """
+    __tablename__ = "patient_attachments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"),
+                                            index=True)
+    evolution_id: Mapped[int] = mapped_column(ForeignKey("evolutions.id"),
+                                              nullable=True)
+    tooth: Mapped[str] = mapped_column(String(2), default="")
+    category: Mapped[str] = mapped_column(String(20), default="outro")
+    description: Mapped[str] = mapped_column(String(255), default="")
+    original_name: Mapped[str] = mapped_column(String(255), default="")
+    stored_name: Mapped[str] = mapped_column(String(80), unique=True)
+    thumb_name: Mapped[str] = mapped_column(String(80), default="")
+    content_type: Mapped[str] = mapped_column(String(60), default="")
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    sha256: Mapped[str] = mapped_column(String(64), default="")
+    uploaded_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                             nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    deleted_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    deleted_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    delete_reason: Mapped[str] = mapped_column(String(255), default="")
+    patient = relationship("Patient")
+    evolution = relationship("Evolution")
+    uploader = relationship("User", foreign_keys=[uploaded_by])
+    deleter = relationship("User", foreign_keys=[deleted_by])
+
+    @property
+    def category_label(self):
+        return ATTACHMENT_CATEGORIES.get(self.category, self.category)
+
+    @property
+    def is_image(self):
+        return self.content_type in ("image/jpeg", "image/png",
+                                     "image/webp")
+
+
+def odontogram_state(entries):
+    """Estado atual derivado do histórico, por dente.
+
+    Retorna {dente: {"faces": {face: lançamento}, "whole": último
+    lançamento de dente inteiro, "last": lançamento vigente mais
+    recente, "planned": [lançamentos planejados vigentes]}}.
+    Lançamento de dente inteiro pinta todas as faces; lançamento de
+    face posterior sobrescreve só aquela face (e vice-versa).
+    Planejado não altera o estado: fica listado à parte.
+    """
+    state = {}
+    ordered = sorted(
+        (e for e in entries if not e.voided_at),
+        key=lambda e: (e.created_at or datetime.min, e.id or 0))
+    for entry in ordered:
+        tooth_state = state.setdefault(
+            entry.tooth, {"faces": {}, "whole": None, "last": None,
+                          "planned": []})
+        if entry.stage == "planejado":
+            tooth_state["planned"].append(entry)
+            continue
+        tooth_state["last"] = entry
+        if entry.face_list:
+            for face in entry.face_list:
+                tooth_state["faces"][face] = entry
+        else:
+            tooth_state["whole"] = entry
+            for face in TOOTH_FACES:
+                tooth_state["faces"][face] = entry
+    return state
+
+
+def tooth_face_layout(tooth):
+    """Posição no desenho -> face. Superior: vestibular em cima;
+    inferior: vestibular embaixo. Mesial sempre voltada para a linha
+    média (quadrantes direitos 1/4/5/8 ficam à esquerda da tela)."""
+    quadrant, position = int(tooth[0]), int(tooth[1])
+    upper = quadrant in (1, 2, 5, 6)
+    right_side = quadrant in (1, 4, 5, 8)
+    return {
+        "top": "V" if upper else "L",
+        "bottom": "L" if upper else "V",
+        "left": "D" if right_side else "M",
+        "right": "M" if right_side else "D",
+        "center": "I" if position <= 3 else "O",
+    }
+
+
+def detect_attachment_type(filename, data):
+    """Valida extensão + magic bytes. Retorna (extensão canônica,
+    content-type) ou None se o conteúdo não bate com a extensão —
+    renomear um executável para .jpg não passa."""
+    ext = os.path.splitext(filename or "")[1].lower()
+    expected = ATTACHMENT_TYPES.get(ext)
+    if not expected or not data:
+        return None
+    kind, content_type = expected
+    if kind == "jpeg":
+        ok = data[:3] == b"\xff\xd8\xff"
+    elif kind == "png":
+        ok = data[:8] == b"\x89PNG\r\n\x1a\n"
+    elif kind == "webp":
+        ok = data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    elif kind == "pdf":
+        ok = data[:5] == b"%PDF-"
+    elif kind == "dicom":
+        # DICOM PS3.10: preâmbulo de 128 bytes + "DICM". Arquivo sem
+        # preâmbulo (formato antigo/cru de alguns sensores) é recusado
+        # de propósito; exporte do software do sensor em DICOM padrão
+        # ou como JPG/PNG.
+        ok = len(data) > 132 and data[128:132] == b"DICM"
+    else:
+        ok = False
+    if not ok:
+        return None
+    return ATTACHMENT_CANONICAL_EXT[kind], content_type
+
+
 class Budget(Base):
     __tablename__ = "budgets"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -1866,8 +2101,22 @@ def create_app(db_url=None):
         # Template aprovado p/ recall fora da janela de 24h (Cloud API)
         WHATSAPP_TEMPLATE_RECALL=os.environ.get(
             "WHATSAPP_TEMPLATE_RECALL", ""),
-        MAX_CONTENT_LENGTH=5 * 1024 * 1024,
+        # Bloco 5 — anexos do prontuário. ATTACHMENTS_DIR fica fora de
+        # static/ (no Compose é o volume clinica_anexos); o limite por
+        # arquivo é ATTACHMENT_MAX_MB (padrão 20 MB).
+        ATTACHMENTS_DIR=os.environ.get("ATTACHMENTS_DIR", "dados/anexos"),
+        ATTACHMENT_MAX_MB=os.environ.get("ATTACHMENT_MAX_MB", "20"),
     )
+    # O teto global de requisição precisa caber o anexo máximo (+
+    # margem do multipart); sem isso o Flask recusava com 413 antes
+    # da validação da rota. Formulários comuns continuam pequenos.
+    try:
+        _attach_mb = max(1, min(200, int(
+            app.config["ATTACHMENT_MAX_MB"] or 20)))
+    except (TypeError, ValueError):
+        _attach_mb = 20
+    app.config["MAX_CONTENT_LENGTH"] = max(
+        5 * 1024 * 1024, (_attach_mb + 2) * 1024 * 1024)
     url = db_url or os.environ.get("DATABASE_URL", "sqlite:///clinica.db")
     if url.startswith("postgres://"):
         url = url.replace("postgres://", "postgresql+psycopg://", 1)
@@ -1993,6 +2242,18 @@ def create_app(db_url=None):
             else (g.user.id if g.user else None),
             action=action, entity=entity, entity_id=entity_id,
             details=(details or "")[:1000]))
+
+    @app.errorhandler(413)
+    def too_large(_exc):
+        # Upload acima do teto global: volta para a tela de origem com
+        # mensagem em pt-BR em vez da página padrão do Flask.
+        flash("Arquivo grande demais para o limite configurado "
+              "(ATTACHMENT_MAX_MB). Reduza o arquivo ou ajuste o "
+              "limite no servidor.", "erro")
+        referrer = request.referrer or ""
+        if referrer.startswith(request.host_url):
+            return redirect(referrer)
+        return redirect(url_for("dashboard"))
 
     # ---------------- autenticação ----------------
     def login_attempts_blocked(username):
@@ -2464,6 +2725,13 @@ def create_app(db_url=None):
             WaitlistEntry.id)).all()
         waitlist_offers = db.scalars(select(WaitlistOffer).order_by(
             WaitlistOffer.id)).all()
+        # Bloco 5 (clínico): odontograma completo e só os METADADOS
+        # dos anexos — binário não entra no zip (backup do volume de
+        # anexos é à parte, ver README).
+        odonto_entries = db.scalars(select(OdontogramEntry).order_by(
+            OdontogramEntry.id)).all()
+        attachments = db.scalars(select(PatientAttachment).order_by(
+            PatientAttachment.id)).all()
 
         datasets = [
             ("pacientes.csv",
@@ -2741,6 +3009,31 @@ def create_app(db_url=None):
                o.send_detail, o.expires_at, o.responded_at,
                o.created_appointment_id, o.created_at)
               for o in waitlist_offers]),
+            ("odontograma.csv",
+             ["id", "paciente_id", "paciente", "dente_fdi", "faces",
+              "condicao", "etapa", "procedimento", "orcamento_id",
+              "evolucao_id", "observacoes", "registrado_por",
+              "criado_em", "anulado_em", "anulado_por",
+              "motivo_anulacao"],
+             [(e.id, e.patient_id, patient_name.get(e.patient_id, ""),
+               e.tooth, e.faces, e.condition, e.stage, e.procedure,
+               e.budget_id, e.evolution_id, e.notes,
+               user_name.get(e.created_by, ""), e.created_at,
+               e.voided_at, user_name.get(e.voided_by, ""),
+               e.void_reason) for e in odonto_entries]),
+            # Metadados dos anexos, sem o binário e sem o nome
+            # armazenado: o hash permite conferir a cópia do volume.
+            ("anexos_metadados.csv",
+             ["id", "paciente_id", "paciente", "evolucao_id", "dente_fdi",
+              "categoria", "descricao", "nome_original", "tipo",
+              "tamanho_bytes", "sha256", "enviado_por", "criado_em",
+              "excluido_em", "excluido_por", "motivo_exclusao"],
+             [(a.id, a.patient_id, patient_name.get(a.patient_id, ""),
+               a.evolution_id, a.tooth, a.category, a.description,
+               a.original_name, a.content_type, a.size_bytes, a.sha256,
+               user_name.get(a.uploaded_by, ""), a.created_at,
+               a.deleted_at, user_name.get(a.deleted_by, ""),
+               a.delete_reason) for a in attachments]),
             ("usuarios.csv",
              ["id", "login", "nome", "perfil", "ativo", "2fa_ativo",
               "criado_em"],
@@ -2761,8 +3054,13 @@ def create_app(db_url=None):
                    "em centavos",
             "observacoes": "Sem senhas, sem segredos/códigos de 2FA e "
                            "sem o corpo das mensagens de WhatsApp "
-                           "(só o resumo das conversas). Não substitui "
-                           "o backup do banco de dados.",
+                           "(só o resumo das conversas). Anexos do "
+                           "prontuário entram só como metadados "
+                           "(anexos_metadados.csv, com SHA-256): os "
+                           "arquivos ficam no volume de anexos "
+                           "(ATTACHMENTS_DIR) e precisam de backup "
+                           "junto ao banco. Não substitui o backup "
+                           "do banco de dados.",
         }
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -2916,10 +3214,29 @@ def create_app(db_url=None):
         p = db.get(Patient, pid) or abort(404)
         audit("visualizar prontuário", "patient", p.id)
         db.commit()
+        attachments = db.scalars(select(PatientAttachment).where(
+            PatientAttachment.patient_id == p.id,
+            PatientAttachment.deleted_at.is_(None)).order_by(
+            PatientAttachment.created_at.desc(),
+            PatientAttachment.id.desc())).all()
+        planned = db.scalar(select(func.count(OdontogramEntry.id)).where(
+            OdontogramEntry.patient_id == p.id,
+            OdontogramEntry.stage == "planejado",
+            OdontogramEntry.voided_at.is_(None))) or 0
+        try:
+            selected_evolution = int(request.args.get("evolucao", ""))
+        except ValueError:
+            selected_evolution = None
         return render_template(
             "patient_record.html", p=p,
             evolutions=sorted(p.evolutions, key=lambda e: e.created_at,
-                              reverse=True))
+                              reverse=True),
+            attachments=attachments,
+            attachment_categories=ATTACHMENT_CATEGORIES,
+            attachment_max_mb=attachment_max_bytes() // (1024 * 1024) or 1,
+            odonto_planned=planned,
+            fdi_teeth=sorted(FDI_ALL),
+            selected_evolution=selected_evolution)
 
     @app.route("/pacientes/<int:pid>/editar", methods=["GET", "POST"])
     @login_required("admin", "recepcao")
@@ -2966,6 +3283,338 @@ def create_app(db_url=None):
             db.commit()
             flash("Evolução registrada.", "ok")
         return redirect(url_for("patient_record", pid=p.id))
+
+    # ---------------- Bloco 5: odontograma e anexos ----------------
+    # Decisão restritiva (documentada no README): odontograma e anexos
+    # são dado clínico — só dentista/admin, nem leitura para
+    # recepção/financeiro (403), igual ao prontuário.
+    CLINICAL_ROLES = ("admin", "dentista")
+
+    def attachment_max_bytes():
+        override = app.config.get("ATTACHMENT_MAX_BYTES")
+        if override:
+            return int(override)
+        try:
+            mb = max(1, min(200, int(
+                app.config.get("ATTACHMENT_MAX_MB") or 20)))
+        except (TypeError, ValueError):
+            mb = 20
+        return mb * 1024 * 1024
+
+    def attachments_dir():
+        path = app.config.get("ATTACHMENTS_DIR") or "dados/anexos"
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def attachment_path(stored_name):
+        """Caminho seguro dentro de ATTACHMENTS_DIR (sem traversal)."""
+        base = os.path.realpath(attachments_dir())
+        path = os.path.realpath(os.path.join(
+            base, os.path.basename(stored_name or "")))
+        if not path.startswith(base + os.sep):
+            abort(404)
+        return path
+
+    def odonto_view(entries, dentition):
+        """Linhas de dentes prontas para o desenho SVG do template."""
+        state = odontogram_state(entries)
+        rows = []
+        for row in ODONTO_ROWS[dentition]:
+            cells = []
+            for tooth in row:
+                ts = state.get(tooth, {"faces": {}, "whole": None,
+                                       "last": None, "planned": []})
+                layout = tooth_face_layout(tooth)
+                polygons = {}
+                for position, face in layout.items():
+                    entry = ts["faces"].get(face)
+                    polygons[position] = {
+                        "face": face,
+                        "color": (TOOTH_CONDITIONS[entry.condition][1]
+                                  if entry else "#ffffff"),
+                        "condition": entry.condition if entry else "",
+                    }
+                whole = ts["whole"]
+                cells.append({
+                    "tooth": tooth, "polygons": polygons,
+                    "whole_label": (whole.condition_label
+                                    if whole and ts["last"] is whole
+                                    and whole.condition != "higido"
+                                    else ""),
+                    "cross": bool(whole and ts["last"] is whole
+                                  and whole.condition in
+                                  ("ausente", "extracao_indicada")),
+                    "planned": bool(ts["planned"]),
+                    "planned_label": "; ".join(
+                        f"{e.procedure or e.condition_label}"
+                        for e in ts["planned"]),
+                })
+            rows.append(cells)
+        return rows, state
+
+    @app.route("/pacientes/<int:pid>/odontograma")
+    @login_required(*CLINICAL_ROLES)
+    def odontogram(pid):
+        p = db.get(Patient, pid) or abort(404)
+        dentition = request.args.get("denticao", "permanente")
+        if dentition not in ODONTO_ROWS:
+            dentition = "permanente"
+        entries = db.scalars(select(OdontogramEntry).where(
+            OdontogramEntry.patient_id == p.id).order_by(
+            OdontogramEntry.created_at.desc(),
+            OdontogramEntry.id.desc())).all()
+        rows, _state = odonto_view(entries, dentition)
+        tooth_filter = request.args.get("dente", "")
+        history = [e for e in entries
+                   if not tooth_filter or e.tooth == tooth_filter]
+        audit("visualizar odontograma", "patient", p.id,
+              details=f"dentição {dentition}")
+        db.commit()
+        return render_template(
+            "odontograma.html", p=p, dentition=dentition, rows=rows,
+            history=history, tooth_filter=tooth_filter,
+            conditions=TOOTH_CONDITIONS, faces=TOOTH_FACES,
+            stages=ODONTO_STAGES,
+            teeth=(FDI_PERMANENT if dentition == "permanente"
+                   else FDI_DECIDUOUS),
+            budgets=sorted(p.budgets, key=lambda b: b.created_at,
+                           reverse=True),
+            printed_at=datetime.now(LOCAL_TZ))
+
+    @app.post("/pacientes/<int:pid>/odontograma")
+    @login_required(*CLINICAL_ROLES)
+    def odontogram_new(pid):
+        p = db.get(Patient, pid) or abort(404)
+        tooth = request.form.get("tooth", "").strip()
+        condition = request.form.get("condition", "")
+        stage = request.form.get("stage", "atual")
+        faces = [f for f in request.form.getlist("faces")
+                 if f in TOOTH_FACES]
+        procedure = request.form.get("procedure", "").strip()
+        dentition = ("decidua" if tooth in FDI_DECIDUOUS
+                     else "permanente")
+        error = ""
+        if tooth not in FDI_ALL:
+            error = "Dente inválido (use a notação FDI, ex.: 36 ou 75)."
+        elif condition not in TOOTH_CONDITIONS:
+            error = "Condição inválida."
+        elif stage not in ODONTO_STAGES:
+            error = "Etapa inválida."
+        elif stage in ("planejado", "executado") and not procedure:
+            error = ("Informe o procedimento para lançamento "
+                     "planejado/executado.")
+        budget = None
+        raw_budget = request.form.get("budget_id", "")
+        if raw_budget and not error:
+            try:
+                budget = db.get(Budget, int(raw_budget))
+            except ValueError:
+                budget = None
+            if not budget or budget.patient_id != p.id:
+                error = "Orçamento não pertence a este paciente."
+                budget = None
+        if error:
+            flash(error, "erro")
+            return redirect(url_for("odontogram", pid=p.id,
+                                    denticao=dentition))
+        entry = OdontogramEntry(
+            patient_id=p.id, tooth=tooth,
+            faces=",".join(sorted(set(faces))), condition=condition,
+            stage=stage, procedure=procedure,
+            budget_id=budget.id if budget else None,
+            notes=request.form.get("notes", "").strip(),
+            created_by=g.user.id)
+        db.add(entry)
+        db.flush()
+        audit("registrar odontograma", "odontogram_entry", entry.id,
+              details=(f"paciente {p.id} dente {tooth} "
+                       f"faces {entry.faces or 'inteiro'} "
+                       f"{condition} ({stage})"
+                       + (f" procedimento: {procedure}" if procedure
+                          else "")
+                       + (f" orçamento #{budget.id}" if budget else "")))
+        db.commit()
+        flash(f"Dente {tooth} registrado: {entry.condition_label} "
+              f"({entry.stage_label.lower()}).", "ok")
+        return redirect(url_for("odontogram", pid=p.id,
+                                denticao=dentition, dente=tooth))
+
+    @app.post("/pacientes/<int:pid>/odontograma/<int:eid>/anular")
+    @login_required(*CLINICAL_ROLES)
+    def odontogram_void(pid, eid):
+        p = db.get(Patient, pid) or abort(404)
+        entry = db.get(OdontogramEntry, eid)
+        if not entry or entry.patient_id != p.id:
+            abort(404)
+        if entry.voided_at:
+            flash("Este lançamento já estava anulado.", "erro")
+        else:
+            entry.voided_at = _now()
+            entry.voided_by = g.user.id
+            entry.void_reason = request.form.get(
+                "reason", "").strip()[:255]
+            audit("anular odontograma", "odontogram_entry", entry.id,
+                  details=(f"paciente {p.id} dente {entry.tooth} "
+                           f"{entry.condition} ({entry.stage}); "
+                           f"motivo: {entry.void_reason or '-'}"))
+            db.commit()
+            flash("Lançamento anulado (o histórico foi mantido).", "ok")
+        dentition = ("decidua" if entry.tooth in FDI_DECIDUOUS
+                     else "permanente")
+        return redirect(url_for("odontogram", pid=p.id,
+                                denticao=dentition, dente=entry.tooth))
+
+    @app.post("/pacientes/<int:pid>/anexos")
+    @login_required(*CLINICAL_ROLES)
+    def attachment_new(pid):
+        p = db.get(Patient, pid) or abort(404)
+        upload = request.files.get("arquivo")
+        category = request.form.get("category", "outro")
+        tooth = request.form.get("tooth", "").strip()
+        evolution = None
+        raw_evolution = request.form.get("evolution_id", "")
+        if raw_evolution:
+            try:
+                evolution = db.get(Evolution, int(raw_evolution))
+            except ValueError:
+                evolution = None
+            if not evolution or evolution.patient_id != p.id:
+                flash("Evolução não pertence a este paciente.", "erro")
+                return redirect(url_for("patient_record", pid=p.id)
+                                + "#anexos")
+        if category not in ATTACHMENT_CATEGORIES:
+            category = "outro"
+        if tooth and tooth not in FDI_ALL:
+            flash("Dente inválido (use a notação FDI, ex.: 36 ou 75).",
+                  "erro")
+            return redirect(url_for("patient_record", pid=p.id) + "#anexos")
+        if not upload or not upload.filename:
+            flash("Selecione um arquivo para anexar.", "erro")
+            return redirect(url_for("patient_record", pid=p.id) + "#anexos")
+        max_bytes = attachment_max_bytes()
+        data = upload.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            flash(f"Arquivo maior que o limite de "
+                  f"{max_bytes // (1024 * 1024) or 1} MB "
+                  "(ATTACHMENT_MAX_MB).", "erro")
+            return redirect(url_for("patient_record", pid=p.id) + "#anexos")
+        detected = detect_attachment_type(upload.filename, data)
+        if not detected:
+            flash("Tipo de arquivo não aceito. Envie JPG, PNG, WebP, "
+                  "PDF ou DICOM (.dcm) — o conteúdo precisa bater com "
+                  "a extensão.", "erro")
+            return redirect(url_for("patient_record", pid=p.id) + "#anexos")
+        ext, content_type = detected
+        stored_name = secrets.token_hex(16) + ext
+        path = os.path.join(attachments_dir(), stored_name)
+        thumb_name = ""
+        try:
+            with open(path, "wb") as fh:
+                fh.write(data)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            # Miniatura só se o Pillow já estiver instalado (não é
+            # dependência do projeto); sem ele a lista usa o original
+            # reduzido por CSS.
+            if content_type.startswith("image/"):
+                try:
+                    from PIL import Image
+                    thumb_name = "thumb_" + stored_name.rsplit(
+                        ".", 1)[0] + ".jpg"
+                    with Image.open(io.BytesIO(data)) as img:
+                        img.thumbnail((320, 320))
+                        img.convert("RGB").save(
+                            os.path.join(attachments_dir(), thumb_name),
+                            "JPEG", quality=80)
+                except Exception:
+                    thumb_name = ""
+            attachment = PatientAttachment(
+                patient_id=p.id,
+                evolution_id=evolution.id if evolution else None,
+                tooth=tooth, category=category,
+                description=request.form.get(
+                    "description", "").strip()[:255],
+                original_name=os.path.basename(upload.filename)[:255],
+                stored_name=stored_name, thumb_name=thumb_name,
+                content_type=content_type, size_bytes=len(data),
+                sha256=hashlib.sha256(data).hexdigest(),
+                uploaded_by=g.user.id)
+            db.add(attachment)
+            db.flush()
+            audit("anexar arquivo", "patient_attachment", attachment.id,
+                  details=(f"paciente {p.id} {category} "
+                           f"{attachment.original_name} "
+                           f"{len(data)} bytes "
+                           f"sha256:{attachment.sha256[:12]}"))
+            db.commit()
+        except Exception:
+            db.rollback()
+            for leftover in (path, os.path.join(
+                    attachments_dir(), thumb_name) if thumb_name else ""):
+                if leftover and os.path.exists(leftover):
+                    os.remove(leftover)
+            raise
+        flash("Anexo salvo no prontuário.", "ok")
+        return redirect(url_for("patient_record", pid=p.id) + "#anexos")
+
+    @app.get("/pacientes/<int:pid>/anexos/<int:aid>/arquivo")
+    @login_required(*CLINICAL_ROLES)
+    def attachment_file(pid, aid):
+        attachment = db.get(PatientAttachment, aid)
+        if (not attachment or attachment.patient_id != pid
+                or attachment.deleted_at):
+            abort(404)
+        thumb = request.args.get("thumb") == "1" and attachment.is_image
+        if thumb and attachment.thumb_name:
+            path = attachment_path(attachment.thumb_name)
+            mimetype, download_name = "image/jpeg", "miniatura.jpg"
+        else:
+            path = attachment_path(attachment.stored_name)
+            mimetype = attachment.content_type
+            download_name = attachment.original_name or "anexo"
+        if not os.path.isfile(path):
+            abort(404)
+        # Miniatura da listagem não gera auditoria própria (a abertura
+        # do prontuário já é auditada); visualização/download do
+        # arquivo, sim. DICOM sempre baixa (o navegador não exibe).
+        download = (request.args.get("download") == "1"
+                    or attachment.content_type == "application/dicom")
+        if not thumb:
+            audit("baixar anexo" if download else "visualizar anexo",
+                  "patient_attachment", attachment.id,
+                  details=f"paciente {pid} {attachment.original_name}")
+            db.commit()
+        response = send_file(
+            path, mimetype=mimetype,
+            as_attachment=download and not thumb,
+            download_name=download_name)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
+    @app.post("/pacientes/<int:pid>/anexos/<int:aid>/excluir")
+    @login_required(*CLINICAL_ROLES)
+    def attachment_delete(pid, aid):
+        attachment = db.get(PatientAttachment, aid)
+        if not attachment or attachment.patient_id != pid:
+            abort(404)
+        if attachment.deleted_at:
+            flash("Este anexo já estava excluído.", "erro")
+        else:
+            attachment.deleted_at = _now()
+            attachment.deleted_by = g.user.id
+            attachment.delete_reason = request.form.get(
+                "reason", "").strip()[:255]
+            audit("excluir anexo", "patient_attachment", attachment.id,
+                  details=(f"paciente {pid} {attachment.original_name} "
+                           f"sha256:{attachment.sha256[:12]}; motivo: "
+                           f"{attachment.delete_reason or '-'}"))
+            db.commit()
+            flash("Anexo excluído da lista (exclusão lógica, "
+                  "auditada).", "ok")
+        return redirect(url_for("patient_record", pid=pid) + "#anexos")
 
     # ---------------- agenda ----------------
     @app.route("/agenda")

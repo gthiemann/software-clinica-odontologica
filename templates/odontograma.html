@@ -1,0 +1,181 @@
+{% extends "base.html" %}
+{% block title %}Odontograma — {{ p.name }}{% endblock %}
+{% block content %}
+<h1>Odontograma — {{ p.name }}{% if p.alerts %} ⚠️{% endif %}</h1>
+<p class="nao-imprimir"><a href="{{ url_for('patient_record', pid=p.id) }}">← voltar ao prontuário</a>
+· <a href="{{ url_for('patient_detail', pid=p.id) }}">cadastro</a></p>
+{% if p.alerts %}<div class="alerta erro">⚠️ {{ p.alerts }}</div>{% endif %}
+<nav class="abas nao-imprimir">
+  <a href="{{ url_for('patient_record', pid=p.id) }}">Prontuário</a>
+  <a class="ativa" href="{{ url_for('odontogram', pid=p.id) }}">Odontograma</a>
+  <a href="{{ url_for('patient_record', pid=p.id) }}#anexos">Anexos</a>
+</nav>
+<p class="mutado">{{ clinic }} · {{ p.name }} · dentição
+  {{ 'permanente' if dentition == 'permanente' else 'decídua' }} ·
+  impresso/gerado em {{ printed_at.strftime('%d/%m/%Y %H:%M') }}</p>
+<p class="nao-imprimir">
+  <a class="botao {% if dentition == 'permanente' %}primario{% endif %}"
+     href="{{ url_for('odontogram', pid=p.id, denticao='permanente') }}">Permanente (11–48)</a>
+  <a class="botao {% if dentition == 'decidua' %}primario{% endif %}"
+     href="{{ url_for('odontogram', pid=p.id, denticao='decidua') }}">Decídua (51–85)</a>
+  <button type="button" onclick="window.print()">🖨 Imprimir</button>
+</p>
+
+<section class="cartao" id="odontograma">
+  {% for row in rows %}
+  <div class="odonto-linha">
+    {% for cell in row %}
+    <div class="dente" data-tooth="{{ cell.tooth }}"
+         title="Dente {{ cell.tooth }}{% if cell.whole_label %} — {{ cell.whole_label }}{% endif %}{% if cell.planned %} · planejado: {{ cell.planned_label }}{% endif %}">
+      <button type="button" class="dente-numero" data-tooth="{{ cell.tooth }}"
+              title="Selecionar dente {{ cell.tooth }} (inteiro)">{{ cell.tooth }}</button>
+      <svg viewBox="0 0 44 44" class="dente-svg{% if cell.planned %} planejado{% endif %}"
+           role="img" aria-label="Dente {{ cell.tooth }}">
+        <polygon class="face" data-tooth="{{ cell.tooth }}" data-face="{{ cell.polygons.top.face }}"
+                 points="0,0 44,0 30,14 14,14" fill="{{ cell.polygons.top.color }}"><title>{{ cell.tooth }} · {{ faces[cell.polygons.top.face] }}</title></polygon>
+        <polygon class="face" data-tooth="{{ cell.tooth }}" data-face="{{ cell.polygons.right.face }}"
+                 points="44,0 44,44 30,30 30,14" fill="{{ cell.polygons.right.color }}"><title>{{ cell.tooth }} · {{ faces[cell.polygons.right.face] }}</title></polygon>
+        <polygon class="face" data-tooth="{{ cell.tooth }}" data-face="{{ cell.polygons.bottom.face }}"
+                 points="44,44 0,44 14,30 30,30" fill="{{ cell.polygons.bottom.color }}"><title>{{ cell.tooth }} · {{ faces[cell.polygons.bottom.face] }}</title></polygon>
+        <polygon class="face" data-tooth="{{ cell.tooth }}" data-face="{{ cell.polygons.left.face }}"
+                 points="0,44 0,0 14,14 14,30" fill="{{ cell.polygons.left.color }}"><title>{{ cell.tooth }} · {{ faces[cell.polygons.left.face] }}</title></polygon>
+        <rect class="face" data-tooth="{{ cell.tooth }}" data-face="{{ cell.polygons.center.face }}"
+              x="14" y="14" width="16" height="16" fill="{{ cell.polygons.center.color }}"><title>{{ cell.tooth }} · {{ faces[cell.polygons.center.face] }}</title></rect>
+        {% if cell.cross %}
+        <line x1="3" y1="3" x2="41" y2="41" class="dente-x"/>
+        <line x1="41" y1="3" x2="3" y2="41" class="dente-x"/>
+        {% endif %}
+      </svg>
+      <div class="dente-rotulo">{{ cell.whole_label }}{% if cell.planned %}<span class="planejado-marca" title="Planejado: {{ cell.planned_label }}">◌ planejado</span>{% endif %}</div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endfor %}
+  <p class="mutado nao-imprimir">Clique numa face para selecioná-la (clique de novo para
+  desmarcar); clique no número para o dente inteiro. Sem face marcada, o
+  lançamento vale para o dente inteiro. Contorno tracejado = há procedimento planejado.</p>
+  <div class="legenda">
+    {% for key, (label, color) in conditions.items() %}
+    <span class="legenda-item"><span class="legenda-cor" style="background:{{ color }}"></span>{{ label }}</span>
+    {% endfor %}
+    <span class="legenda-item"><span class="legenda-cor planejado-cor"></span>Planejado (contorno)</span>
+  </div>
+</section>
+
+<section class="cartao nao-imprimir">
+  <h3>Registrar no odontograma</h3>
+  <form method="post" action="{{ url_for('odontogram_new', pid=p.id) }}" id="odonto-form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Dente (FDI)
+        <select name="tooth" id="odonto-tooth" required>
+          {% for t in teeth %}<option value="{{ t }}" {% if tooth_filter == t %}selected{% endif %}>{{ t }}</option>{% endfor %}
+        </select></label>
+      <label>Condição
+        <select name="condition" id="odonto-condition" required>
+          {% for key, (label, color) in conditions.items() %}
+          <option value="{{ key }}">{{ label }}</option>
+          {% endfor %}
+        </select></label>
+      <label>Orçamento vinculado (opcional)
+        <select name="budget_id">
+          <option value="">— nenhum —</option>
+          {% for b in budgets %}
+          <option value="{{ b.id }}">#{{ b.id }} · {{ b.status }} · {{ fmt_money(b.total_cents) }} · {{ b.created_at|localtime }}</option>
+          {% endfor %}
+        </select></label>
+    </div>
+    <fieldset class="faces-campo">
+      <legend>Faces (nenhuma = dente inteiro)</legend>
+      {% for key, label in faces.items() %}
+      <label class="inline"><input type="checkbox" name="faces" value="{{ key }}" class="face-check"> {{ key }} · {{ label }}</label>
+      {% endfor %}
+    </fieldset>
+    <fieldset class="faces-campo">
+      <legend>Etapa</legend>
+      {% for key, label in stages.items() %}
+      <label class="inline"><input type="radio" name="stage" value="{{ key }}" {% if key == 'atual' %}checked{% endif %}> {{ label }}</label>
+      {% endfor %}
+      <span class="mutado">Planejado não muda o estado atual; executado passa a ser o estado.</span>
+    </fieldset>
+    <div class="linha">
+      <label>Procedimento (obrigatório se planejado/executado)
+        <input name="procedure" placeholder="Ex.: restauração em resina, coroa metalocerâmica"></label>
+      <label>Observação <input name="notes" placeholder="Material, detalhe clínico…"></label>
+    </div>
+    <button class="primario" type="submit">Registrar</button>
+    <span class="mutado" id="odonto-selecao"></span>
+  </form>
+</section>
+
+<section class="cartao" id="historico">
+  <h3>Histórico{% if tooth_filter %} — dente {{ tooth_filter }}
+    <a class="nao-imprimir" href="{{ url_for('odontogram', pid=p.id, denticao=dentition) }}">(ver todos)</a>{% endif %}</h3>
+  {% if history %}
+  <table><tr><th>Data</th><th>Dente</th><th>Faces</th><th>Condição</th><th>Etapa</th>
+  <th>Procedimento / orçamento</th><th>Quem</th><th>Observação</th><th class="nao-imprimir"></th></tr>
+  {% for e in history %}
+  <tr{% if e.voided_at %} class="anulado"{% endif %}>
+    <td>{{ e.created_at|localtime }}</td>
+    <td><a href="{{ url_for('odontogram', pid=p.id, denticao=dentition, dente=e.tooth) }}">{{ e.tooth }}</a></td>
+    <td>{{ e.faces or 'inteiro' }}</td>
+    <td><span class="legenda-cor" style="background:{{ conditions[e.condition][1] }}"></span>{{ e.condition_label }}</td>
+    <td><span class="status">{{ e.stage_label }}</span></td>
+    <td>{{ e.procedure }}{% if e.budget_id %} · <a href="{{ url_for('budget_detail', bid=e.budget_id) }}">orçamento #{{ e.budget_id }}</a>{% endif %}</td>
+    <td>{{ e.author.name if e.author else '' }}</td>
+    <td>{{ e.notes }}{% if e.voided_at %}<br><span class="mutado">anulado em {{ e.voided_at|localtime }}
+      por {{ e.voider.name if e.voider else '' }}{% if e.void_reason %} — {{ e.void_reason }}{% endif %}</span>{% endif %}</td>
+    <td class="nao-imprimir">{% if not e.voided_at %}
+      <form method="post" class="inline" action="{{ url_for('odontogram_void', pid=p.id, eid=e.id) }}"
+            onsubmit="return confirm('Anular este lançamento? O histórico é mantido.')">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input name="reason" placeholder="motivo" size="10">
+        <button type="submit">Anular</button>
+      </form>{% endif %}</td>
+  </tr>
+  {% endfor %}</table>
+  {% else %}<p>Nenhum lançamento{% if tooth_filter %} para este dente{% endif %} ainda.</p>{% endif %}
+</section>
+
+<script>
+(function () {
+  var toothSel = document.getElementById('odonto-tooth');
+  var checks = Array.prototype.slice.call(document.querySelectorAll('.face-check'));
+  var label = document.getElementById('odonto-selecao');
+  function sync() {
+    var tooth = toothSel.value;
+    var marked = checks.filter(function (c) { return c.checked; })
+                       .map(function (c) { return c.value; });
+    document.querySelectorAll('.face').forEach(function (el) {
+      el.classList.toggle('selecionada',
+        el.dataset.tooth === tooth && marked.indexOf(el.dataset.face) >= 0);
+    });
+    document.querySelectorAll('.dente-numero').forEach(function (el) {
+      el.classList.toggle('selecionado', el.dataset.tooth === tooth);
+    });
+    label.textContent = 'Selecionado: dente ' + tooth +
+      (marked.length ? ', faces ' + marked.join(', ') : ' (inteiro)');
+  }
+  function selectTooth(tooth, clearFaces) {
+    toothSel.value = tooth;
+    if (clearFaces) checks.forEach(function (c) { c.checked = false; });
+    sync();
+  }
+  document.querySelectorAll('.face').forEach(function (el) {
+    el.addEventListener('click', function () {
+      if (toothSel.value !== el.dataset.tooth) selectTooth(el.dataset.tooth, true);
+      checks.forEach(function (c) {
+        if (c.value === el.dataset.face) c.checked = !c.checked;
+      });
+      sync();
+    });
+  });
+  document.querySelectorAll('.dente-numero').forEach(function (el) {
+    el.addEventListener('click', function () { selectTooth(el.dataset.tooth, true); });
+  });
+  toothSel.addEventListener('change', function () { selectTooth(toothSel.value, true); });
+  checks.forEach(function (c) { c.addEventListener('change', sync); });
+  sync();
+})();
+</script>
+{% endblock %}

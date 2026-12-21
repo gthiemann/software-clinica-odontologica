@@ -864,3 +864,188 @@ limitações e pendências. Atualizar a cada bloco entregue.
    (`docker compose exec app python app.py crm-expirar-ofertas`,
    ex. de hora em hora) — sem ele, a expiração acontece ao abrir o
    CRM ou quando o paciente responde.
+
+## Bloco 5 — Clínico (2026-12-21)
+
+### Achado inicial
+
+- O prontuário era só anamnese + evoluções em texto livre: o campo
+  "dente" da evolução aceitava qualquer texto ("36 oclusal") e não
+  havia estado dentário estruturado nem onde guardar foto,
+  radiografia ou PDF do paciente.
+- Não existia nenhum upload de arquivo no sistema; o teto global de
+  requisição era 5 MB (`MAX_CONTENT_LENGTH`), abaixo do padrão de
+  20 MB pedido para anexos — sem ajustar isso, o Flask recusaria o
+  upload com 413 antes da validação da rota.
+- Pillow não está instalado nem em `requirements.txt`; pela regra de
+  não adicionar dependência pesada, a miniatura precisava funcionar
+  sem ele.
+- O backup automatizado (`deploy/backup-db.sh`) cobre só o banco:
+  anexo em arquivo fora do banco ficaria fora do backup se ninguém
+  incluísse o volume — risco registrado como pendência abaixo.
+
+### Implementado
+
+**Odontograma visual** (`/pacientes/<id>/odontograma`, aba no
+prontuário):
+
+- Dentição permanente FDI 11–48 e decídua 51–85, alternável;
+  desenho em SVG gerado no servidor (sem CDN), 5 faces por dente
+  (V/L/M/D/O-I) com orientação correta por quadrante (vestibular
+  cima/baixo conforme arcada, mesial voltada à linha média, centro
+  incisal nos anteriores e oclusal nos posteriores). Clique na face
+  seleciona/desmarca, clique no número seleciona o dente inteiro;
+  sem JavaScript o formulário (seletor + caixas de face) funciona.
+- 14 condições com cor e legenda: hígido, cárie, restauração,
+  selante, fratura, endodontia, coroa, prótese, implante, ausente,
+  extração indicada, resto radicular, incluso/impactado, outro.
+  Ausente/extração indicada ganham X sobre o dente.
+- Etapa do lançamento: condição atual, **planejado** (contorno
+  tracejado, não altera o estado) ou **executado** (vira o estado);
+  planejado/executado exigem texto do procedimento e podem vincular
+  um orçamento **do próprio paciente** (orçamento de outro é
+  recusado).
+- Histórico é a fonte da verdade (tabela `odontogram_entries`): o
+  estado atual por dente/face é derivado do lançamento vigente mais
+  recente (dente inteiro pinta todas as faces; face posterior
+  sobrescreve só ela). Correção = **anular com motivo** e relançar;
+  histórico por dente mostra quem/quando/o quê, inclusive anulados.
+- Impressão pelo navegador: cabeçalho (clínica/paciente/dentição/
+  data), desenho com cores (`print-color-adjust`), legenda e
+  histórico; formulário e navegação somem no papel.
+- Evolução continua podendo referenciar dente (com sugestões FDI) e
+  dente válido vira link para o histórico daquele dente.
+
+**Anexos no prontuário** (aba/seção Anexos):
+
+- Upload JPG/PNG/WebP/PDF/DICOM com validação de extensão **e**
+  magic bytes (renomear executável não passa; DICOM exige preâmbulo
+  `DICM` do padrão PS3.10), tamanho máximo `ATTACHMENT_MAX_MB`
+  (padrão 20 MB; teto global do Flask ajustado para caber o anexo
+  + margem, com página de erro 413 em pt-BR).
+- Arquivo fora de `static/`, em `ATTACHMENTS_DIR` (Compose: volume
+  novo `clinica_anexos` em `/app/dados/anexos`, criado no Dockerfile
+  com o dono do usuário do app), nome armazenado aleatório
+  (32 hex + extensão canônica), permissão 0600, SHA-256 e tamanho
+  gravados. Nenhuma URL pública/adivinhável: abrir/baixar só pela
+  rota autenticada, com `nosniff`, `Cache-Control: private,
+  no-store` e conferência de que o anexo é daquele paciente (404
+  cruzado). DICOM sempre baixa (navegador não exibe).
+- Categoria (foto/radiografia/documento/exame/outro), descrição,
+  dente FDI opcional e vínculo opcional a evolução do paciente
+  ("anexar arquivo" na linha da evolução pré-seleciona).
+- Miniatura: sem Pillow (padrão) a lista mostra o original reduzido
+  por CSS; se o Pillow estiver instalado no ambiente, gera
+  miniatura JPEG de até 320 px automaticamente, sem mudar código.
+- **Exclusão lógica auditada**: some da lista/download, binário
+  permanece no disco para recuperação; purga é manual no servidor.
+- Exportação: `odontograma.csv` completo e `anexos_metadados.csv`
+  só com metadados (sem binário, sem nome armazenado; SHA-256
+  permite conferir a cópia do volume) + nota nos `metadados.json`.
+  README ganhou seção "Clínico (Bloco 5)" com o passo a passo e o
+  alerta de backup do volume junto ao banco, com comando de exemplo.
+
+**Acesso e auditoria:** decisão restritiva — odontograma e anexos
+só para **dentista/admin**, inclusive leitura; recepção/financeiro
+recebem 403 em todas as rotas (GET, registrar, anular, upload,
+download, excluir), igual ao prontuário. Auditados: visualizar/
+registrar/anular odontograma e anexar/visualizar/baixar/excluir
+anexo (miniatura da listagem não gera auditoria própria; a abertura
+do prontuário já é auditada).
+
+Sem dependência nova, sem tocar `site/` nem `whatsapp_gateway/`,
+migração só por `create_all` das duas tabelas novas (nenhuma coluna
+nova em tabela existente), idempotente em PostgreSQL/SQLite.
+
+### Self-tests (números)
+
+- Antes: **79 testes verdes**. Depois: **92 verdes** (79 + 13 novos
+  em `tests/test_roadmap5_clinico.py`), suíte completa em ~57 s.
+- Novos cobrem: estado derivado (face x dente inteiro, planejado
+  não vira estado, anulado ignorado), layout de faces por
+  quadrante, registrar condição/face com cor/legenda/histórico/
+  auditoria, decídua 51–85 e FDI inválido recusado, planejado x
+  executado (procedimento obrigatório, vínculo com orçamento do
+  paciente e recusa de orçamento alheio), anulação revertendo o
+  estado, magic bytes (válidos e falsos, DICOM sem preâmbulo),
+  upload válido com hash/nome aleatório/download/headers, tipo
+  falso e arquivo grande recusados sem gravar nada, PDF/DICOM e
+  vínculo com evolução (alheia recusada), exclusão lógica (some da
+  lista/download, binário fica, auditoria), 403 de recepção/
+  financeiro em todas as rotas clínicas e dentista liberado,
+  exportação com metadados e sem binário/nome armazenado.
+- Smoke HTTP em servidor real (SQLite temporário): `/saude`, login,
+  cadastro de paciente, odontograma permanente e decíduo, registro
+  de cárie 36 O/V, prontuário com abas, upload multipart PNG,
+  download com `nosniff`, rotas críticas (`/`, `/agenda`,
+  `/pacientes`, `/orcamentos`, `/estoque`, `/exportar`) todas 200 e
+  acesso anônimo ao anexo redirecionando para o login.
+- Migração conferida sobre cópia do `clinica.db` local: tabelas
+  novas criadas, dados existentes preservados; arquivo de anexo
+  gravado com permissão 0600.
+
+### Bugs achados/corrigidos
+
+- Teto global de 5 MB recusaria anexo legítimo de até 20 MB com
+  413 genérico: `MAX_CONTENT_LENGTH` agora deriva de
+  `ATTACHMENT_MAX_MB` (+ margem de multipart) e o erro 413 volta
+  para a tela de origem com mensagem em pt-BR.
+- Nenhum bug de regressão: os 79 testes anteriores seguiram verdes
+  sem alteração.
+
+### Decisões
+
+- **Histórico como fonte da verdade** (sem tabela de "estado
+  atual"): estado derivado evita divergência entre desenho e
+  histórico e torna anulação/correção naturais. Custo: derivar em
+  memória por paciente — trivial na escala da clínica.
+- **Acesso restritivo** (dentista/admin, sem leitura mínima para
+  recepção/financeiro): odontograma e radiografia são dado clínico;
+  se a recepção precisar anexar documento administrativo no futuro,
+  é decisão nova (categoria separada), não afrouxar este bloco.
+- **Sem Pillow**: miniatura por CSS com o original; Pillow, se um
+  dia for instalado por outro motivo, ativa miniatura real sozinho.
+- **DICOM opaco**: aceita e guarda o arquivo padrão, sem
+  visualizador nem leitura de metadados; download para o software
+  da clínica. DICOM sem preâmbulo `DICM` é recusado de propósito
+  (validação por magic bytes).
+- **Exclusão lógica sem purga automática**: prontuário não se apaga
+  por clique; liberar disco é ato manual e consciente no servidor.
+- Vínculo do planejado/executado é com o **orçamento** (não com item
+  do orçamento): suficiente para rastrear; item exigiria seleção
+  encadeada e o procedimento já vai em texto.
+
+### Limitações
+
+- Sem visualizador DICOM, edição/medida/contraste de radiografia,
+  nem importação automática do sensor — upload é manual.
+- Sem Pillow, foto grande pesa na abertura do prontuário (a
+  "miniatura" é o original reduzido por CSS).
+- Odontograma não gera orçamento a partir do planejado, não tem
+  faces compostas pré-definidas (MOD etc.), raízes/canais, nem
+  desenho anatômico de coroa/raiz — é o diagrama de faces clássico.
+- Um arquivo por upload (sem múltiplos de uma vez nem arrastar).
+- A purga de anexos excluídos e a conferência de integridade por
+  SHA-256 são manuais; não há rotina de verificação do volume.
+
+### Pendências de Guilherme
+
+1. **Volume no servidor**: ao atualizar, o Compose cria o volume
+   `clinica_anexos` sozinho (conferir o nome real com
+   `docker volume ls`, há prefixo do projeto) — e o **backup
+   precisa passar a copiar banco + volume de anexos juntos**
+   (comando de exemplo no README). Incluir o volume no
+   `deploy/backup-db.sh` automatizado ficou para decisão dele
+   (mexe no script de backup já em uso); até lá, backup só do banco
+   restaura metadados sem os arquivos.
+2. **Sensor de raio-X/formato**: confirmar como o sensor/software da
+   clínica exporta (DICOM padrão com `DICM`, JPG ou PNG) e testar
+   um arquivo real de cada tipo; se sair DICOM cru sem preâmbulo ou
+   formato proprietário, decidir exportar em JPG/PNG ou afrouxar a
+   validação conscientemente.
+3. **Limite de tamanho**: confirmar se 20 MB por arquivo basta
+   (foto de celular e panorâmica costumam caber; tomografia/CBCT
+   não é caso de uso aqui) ou ajustar `ATTACHMENT_MAX_MB` no `.env`.
+4. Opcional: instalar Pillow na imagem para miniaturas reais se o
+   prontuário ficar pesado com muitas fotos (mudança de
+   `requirements.txt`/Dockerfile, não feita neste bloco).

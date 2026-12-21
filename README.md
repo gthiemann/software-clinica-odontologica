@@ -211,6 +211,8 @@ docker compose logs -f app
 | `CRM_WAITLIST_OFFER_HOURS` | validade da oferta de encaixe em horas (padrão 4) |
 | `CRM_WAITLIST_OFFER_LIMIT` | quantos da lista recebem a oferta do mesmo horário (padrão 3) |
 | `WHATSAPP_TEMPLATE_RECALL` | template aprovado de recall na Meta (fora da janela de 24h) |
+| `ATTACHMENTS_DIR` | pasta dos anexos do prontuário, fora de `static/` (Compose: volume `clinica_anexos` em `/app/dados/anexos`) |
+| `ATTACHMENT_MAX_MB` | tamanho máximo por anexo em MB (padrão 20) |
 
 ## WhatsApp por QR Code (teste, sem a Meta)
 
@@ -720,6 +722,99 @@ financeiro não opera CRM).
   `docs/roadmap-achados.md`, Bloco 4).
 
 
+## Clínico (Bloco 5)
+
+Odontograma visual e anexos no prontuário, nas abas **Prontuário /
+Odontograma / Anexos** da tela do paciente. Acesso **só dentista e
+admin** (decisão restritiva: é dado clínico, igual ao prontuário —
+recepção e financeiro recebem 403 também na leitura). Tudo auditado
+(visualizar/registrar/anular odontograma, anexar/visualizar/baixar/
+excluir anexo).
+
+### Odontograma (**Prontuário → Odontograma**)
+
+- Dentição **permanente (FDI 11–48)** ou **decídua (51–85)**,
+  alternável na tela; desenho em SVG gerado no servidor, sem CDN.
+  Clique numa face (V/L/M/D/O-I) para selecioná-la ou no número para
+  o dente inteiro; sem JavaScript, use o seletor de dente + caixas
+  de face do formulário.
+- Condições: hígido, cárie, restauração, selante, fratura,
+  endodontia, coroa, prótese, implante, ausente, extração indicada,
+  resto radicular, incluso/impactado e outro — cada uma com cor no
+  desenho e na legenda. Ausente/extração indicada ganham um X.
+- Etapa do lançamento: **condição atual**, **planejado** (contorno
+  tracejado; não muda o estado atual) ou **executado** (passa a ser
+  o estado). Planejado/executado pedem o texto do procedimento e
+  podem vincular um **orçamento do paciente**.
+- O estado atual é **derivado do histórico**: vale o lançamento
+  vigente mais recente por dente/face. Correção é **anular com
+  motivo** e lançar de novo — nada é editado/apagado, e o histórico
+  por dente mostra quem/quando/o quê (inclusive anulados, riscados).
+- Botão **Imprimir** gera a folha do odontograma (cabeçalho com
+  paciente/dentição/data, desenho, legenda e histórico) pelo
+  imprimir do navegador.
+
+### Anexos do prontuário (**Prontuário → Anexos**)
+
+- Upload de **JPG, PNG, WebP, PDF ou DICOM (.dcm)**, até
+  `ATTACHMENT_MAX_MB` (padrão 20 MB). A validação confere extensão
+  **e** conteúdo (magic bytes): executável renomeado não entra.
+  DICOM precisa do formato padrão com preâmbulo `DICM` — arquivo cru
+  de sensor sem preâmbulo é recusado; exporte do software do sensor
+  em DICOM padrão ou JPG/PNG.
+- Categoria (foto/radiografia/documento/exame/outro), descrição,
+  dente FDI opcional e vínculo opcional a uma evolução (na lista de
+  evoluções, "anexar arquivo" já pré-seleciona).
+- O arquivo fica em `ATTACHMENTS_DIR` (fora de `static/`), com nome
+  aleatório e SHA-256 gravado; não existe URL pública nem
+  adivinhável — abrir/baixar passa sempre pela rota autenticada
+  (dentista/admin), com `nosniff` e sem cache compartilhado.
+  Miniatura na lista: se o Pillow estiver instalado no ambiente, é
+  gerada uma miniatura; sem ele (padrão, sem dependência nova), a
+  lista mostra o original reduzido por CSS.
+- **Exclusão é lógica e auditada**: some da lista/download, mas o
+  binário permanece no disco para recuperação; purga definitiva é
+  manual no servidor, fora do sistema.
+- A exportação (`/exportar`) traz `odontograma.csv` completo e
+  `anexos_metadados.csv` **só com metadados** (sem binário e sem o
+  nome armazenado; o SHA-256 permite conferir a cópia).
+
+### ⚠️ Backup do volume de anexos (obrigatório)
+
+Os arquivos anexados **não estão no banco** nem na exportação CSV.
+No Docker Compose eles vivem no volume **`clinica_anexos`**
+(`/app/dados/anexos`). O backup precisa copiar **banco + volume de
+anexos juntos**, senão uma restauração traz os metadados (nome,
+hash, vínculo) sem os arquivos. Exemplo manual no servidor:
+
+```bash
+# banco (como já é feito) + volume de anexos no mesmo carimbo
+docker compose exec -T db pg_dump -U clinica clinica | gzip > backups/clinica-$(date +%F-%H%M).sql.gz
+docker run --rm -v clinica_anexos:/anexos:ro -v "$PWD/backups:/destino" \
+  alpine tar czf /destino/anexos-$(date +%F-%H%M).tar.gz -C /anexos .
+```
+
+Confira o nome real do volume com `docker volume ls` (o Compose
+prefixa o nome do projeto). Incluir o volume no
+`deploy/backup-db.sh` automatizado é pendência registrada em
+`docs/roadmap-achados.md` (Bloco 5) — até lá, rode o comando acima
+junto ao backup do banco.
+
+### Limitações do Bloco 5
+
+- Sem visualizador DICOM no navegador: DICOM baixa para abrir no
+  software do sensor/visualizador da clínica. Sem edição de imagem,
+  medidas ou contraste de radiografia.
+- Sem Pillow (padrão), a "miniatura" é o arquivo original reduzido
+  por CSS — foto grande pesa na abertura do prontuário. Instalar
+  Pillow no ambiente ativa miniaturas de verdade sem mudar código.
+- Odontograma é registro clínico, não plano de tratamento completo:
+  não gera orçamento automaticamente a partir do planejado (o
+  vínculo é manual, por orçamento já existente), não tem faces
+  compostas pré-definidas (ex.: MOD) nem notação de raízes/canais.
+- Exclusão lógica não apaga o binário: o disco só libera espaço com
+  purga manual no servidor.
+
 ## Perfis
 
 - **admin**: tudo, inclusive usuários
@@ -728,14 +823,15 @@ financeiro não opera CRM).
   estoque, cobranças Pix, assinaturas e convênios (elegibilidade,
   autorização, guias e lotes; não cadastra operadora/tabela, não
   baixa recebimento nem importa retorno; não vê financeiro,
-  conciliação, NFS-e nem prontuário)
-- **dentista**: agenda, pacientes, prontuário/evolução, orçamentos,
+  conciliação, NFS-e, prontuário, odontograma nem anexos)
+- **dentista**: agenda, pacientes, prontuário/evolução,
+  odontograma e anexos clínicos, orçamentos,
   funil do CRM só dos orçamentos vinculados a ele (não move etapa,
   não vê campanha/lista de espera), baixa de estoque
 - **financeiro**: financeiro, Pix, conciliação, NFS-e, assinaturas,
   convênios completo (operadoras/tabelas, baixa, glosas/recursos),
-  estoque completo (produto/entrada), orçamentos (não vê prontuário
-  nem CRM)
+  estoque completo (produto/entrada), orçamentos (não vê prontuário,
+  odontograma, anexos nem CRM)
 
 Dentistas são usuários com perfil `dentista` (criados em Usuários);
 são eles que aparecem na agenda.
@@ -747,7 +843,8 @@ são eles que aparecem na agenda.
   conversas/oportunidades já preparada)
 - Interação natural por regras/intenções em pt-BR; LLM é ponto de
   extensão opcional desligado (`whatsapp.py: llm_reply`)
-- Sem odontograma visual, anexos de imagem/raio-X, prescrição/atestado
+- Sem prescrição/atestado (odontograma visual e anexos de
+  imagem/raio-X entraram no Bloco 5)
 - Sem pesquisa automática de preços/compras, contas a pagar,
   parcelas/inadimplência, relatórios além do dashboard
 - Pix manual não tem confirmação automática do banco; provedores
