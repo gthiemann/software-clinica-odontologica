@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Cobranças Pix</h1>
+{% if provider_ready %}<p class="mutado">Modo provedor: {{ provider_name }} (baixa automática pelo webhook, se configurado).</p>
+{% elif manual_ready %}<p class="mutado">Modo manual: QR/copia-e-cola gerado com a chave Pix da clínica; a baixa é manual ou pela <a href="{{ url_for('reconciliation') }}">conciliação do extrato</a>.</p>
+{% else %}<div class="alerta erro">Pix não configurado. Preencha <code>PIX_KEY</code> (modo manual) ou <code>PIX_PROVIDER/PIX_API_URL/PIX_API_TOKEN</code> (provedor) no <code>.env</code> do servidor e reinicie o app. Ver README, seção “Dinheiro/documento (Bloco 2)”.</div>{% endif %}
+<section class="cartao nao-imprimir">
+  <h2>Nova cobrança</h2>
+  <form method="post" action="{{ url_for('pix_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Paciente
+        <select name="patient_id">
+          <option value="">— selecione —</option>
+          {% for p in patients %}<option value="{{ p.id }}" {% if pre_budget and pre_budget.patient_id==p.id %}selected{% endif %}>{{ p.name }}</option>{% endfor %}
+        </select></label>
+      <label>Orçamento (opcional)
+        <select name="budget_id">
+          <option value="">— sem orçamento —</option>
+          {% for b in budgets %}<option value="{{ b.id }}" {% if pre_budget and pre_budget.id==b.id %}selected{% endif %}>#{{ b.id }} {{ b.patient.name }} — {{ fmt_money(b.total_cents) }} ({{ b.status }})</option>{% endfor %}
+        </select></label>
+      <label>Valor (R$) <input name="amount" placeholder="saldo do orçamento" inputmode="decimal"></label>
+    </div>
+    <div class="linha">
+      <label>Vencimento <input name="due_date" type="date"></label>
+      <label>Descrição <input name="description" placeholder="ex.: parcela do tratamento"></label>
+    </div>
+    <button class="primario" type="submit">Gerar cobrança Pix</button>
+  </form>
+</section>
+<section class="cartao">
+{% if charges %}
+<table><tr><th>#</th><th>Paciente</th><th>Valor</th><th>Vencimento</th><th>Modo</th><th>Status</th><th></th></tr>
+{% for c in charges %}
+<tr><td>{{ c.id }}</td><td>{{ c.patient.name }}</td><td>{{ fmt_money(c.amount_cents) }}</td>
+<td>{{ c.due_date.strftime('%d/%m/%Y') if c.due_date else '—' }}{% if c.overdue %} <span class="status recusado">vencida</span>{% endif %}</td>
+<td>{{ c.provider }}</td><td><span class="status {{ 'aprovado' if c.status=='paga' else 'recusado' if c.status in ['cancelada','erro'] else '' }}">{{ c.status }}</span></td>
+<td><a href="{{ url_for('pix_detail', cid=c.id) }}">abrir</a></td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhuma cobrança Pix ainda.</p>{% endif %}
+</section>
+{% endblock %}

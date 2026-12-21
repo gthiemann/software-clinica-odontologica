@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Cobrança Pix #{{ c.id }} — {{ fmt_money(c.amount_cents) }}</h1>
+<section class="cartao">
+  <p>{{ clinic }} · Paciente: {{ c.patient.name }}
+  {% if c.budget_id %}· Orçamento <a href="{{ url_for('budget_detail', bid=c.budget_id) }}">#{{ c.budget_id }}</a>{% endif %}
+  {% if c.due_date %}· Vencimento: {{ c.due_date.strftime('%d/%m/%Y') }}{% endif %}
+  · Status: <span class="status {{ 'aprovado' if c.status=='paga' else 'recusado' if c.status in ['cancelada','erro'] else '' }}">{{ c.status }}</span>
+  {% if c.overdue %}<span class="status recusado">vencida</span>{% endif %}
+  · Modo: {{ c.provider }}</p>
+  {% if c.description %}<p>{{ c.description }}</p>{% endif %}
+  {% if c.provider_error %}<div class="alerta erro">{{ c.provider_error }}</div>{% endif %}
+  {% if c.status == 'paga' %}
+    <p>✅ Pagamento baixado no financeiro{% if c.paid_at %} em {{ c.paid_at|localtime }}{% endif %}{% if c.end_to_end_id %} · E2E {{ c.end_to_end_id }}{% endif %}.</p>
+  {% elif c.payload %}
+    <div style="text-align:center">{{ qr_svg|safe }}</div>
+    <label>Pix copia e cola
+      <textarea readonly rows="4" onclick="this.select()">{{ c.payload }}</textarea></label>
+    <label>Link compartilhável da cobrança (enviar ao paciente)
+      <input readonly value="{{ share_url }}" onclick="this.select()"></label>
+  {% endif %}
+  <div class="nao-imprimir" style="display:flex;gap:.5rem;flex-wrap:wrap;margin-top:1rem">
+    <button onclick="window.print()">Imprimir</button>
+    {% if can_settle and c.status in ['pendente','erro'] %}
+    <form method="post" action="{{ url_for('pix_confirm', cid=c.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="primario" type="submit">Confirmar recebimento (baixa manual)</button></form>
+    <form method="post" action="{{ url_for('pix_retry', cid=c.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Reenviar/regenerar</button></form>
+    {% if c.provider_charge_id %}<form method="post" action="{{ url_for('pix_query_provider', cid=c.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Consultar provedor</button></form>{% endif %}
+    <form method="post" action="{{ url_for('pix_cancel', cid=c.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Cancelar cobrança</button></form>
+    {% endif %}
+  </div>
+</section>
+{% endblock %}

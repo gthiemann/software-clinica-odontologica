@@ -38,6 +38,17 @@ tela `/auditoria` só para admin (filtros e paginação) e exportação
 completa em `/exportar` (zip de CSVs + metadados, só admin,
 registrada em auditoria). Passo a passo na seção "Segurança (Bloco 1)".
 
+Bloco 2 do roadmap — dinheiro/documento: cobranças Pix vinculadas a
+orçamento/pagamento (modo manual com a chave da clínica gerando
+BR Code/QR localmente, ou provedor configurável por env com webhook
+fail-closed e baixa idempotente no financeiro), conciliação de
+recebimentos por importação OFX/CSV com casamento sugerido, fila de
+NFS-e (manual ou provedor agregador por env) e assinatura/aceite
+eletrônico com link de uso único, hash SHA-256 e trilha (modo
+interno não é assinatura qualificada ICP-Brasil; provedor externo
+configurável por env). Passo a passo na seção
+"Dinheiro/documento (Bloco 2)".
+
 **Stack:** Python 3.12 + Flask + SQLAlchemy, PostgreSQL em produção
 (Docker Compose), SQLite para teste local, QR gerado com `segno`
 (SVG, sem CDN), interface server-side em pt-BR responsiva.
@@ -170,6 +181,19 @@ docker compose logs -f app
 | `BACKUP_ENCRYPTION_PASSPHRASE_FILE` | arquivo `chmod 600` com a frase-senha (openssl) |
 | `BACKUP_ENCRYPTION_PASSPHRASE` | frase-senha direto na variável (prefira o arquivo/GPG) |
 | `BACKUP_CRON_SCHEDULE` | agenda do cron do backup (padrão `12 3 * * *`) |
+| `PIX_KEY` | chave Pix da clínica (modo manual, sem provedor) |
+| `PIX_MERCHANT_NAME/CITY` | nome/cidade no BR Code (25/15 caracteres) |
+| `PIX_PROVIDER/API_URL/API_TOKEN` | provedor Pix (só com os três preenchidos) |
+| `PIX_WEBHOOK_SECRET` | segredo do webhook Pix (sem ele, webhook desligado) |
+| `NFSE_PROVIDER/API_URL/API_TOKEN` | provedor agregador de NFS-e |
+| `NFSE_MUNICIPALITY_CODE` | código IBGE do município |
+| `NFSE_SERVICE_CODE/DESCRIPTION` | item da lista de serviços e descrição padrão |
+| `NFSE_ISS_PERCENT` | alíquota de ISS padrão (%) |
+| `NFSE_CLINIC_CNPJ` | CNPJ da clínica (enviado ao provedor) |
+| `NFSE_CLINIC_MUNICIPAL_REGISTRATION` | inscrição municipal da clínica |
+| `SIGNATURE_PROVIDER/API_URL/API_TOKEN` | provedor externo de assinatura |
+| `SIGNATURE_LINK_DAYS` | validade do link de aceite (padrão 7, máx. 30) |
+| `INTEGRATION_HTTP_TIMEOUT` | timeout (s) das chamadas a provedores (padrão 15) |
 
 ## WhatsApp por QR Code (teste, sem a Meta)
 
@@ -351,29 +375,144 @@ paciente, visualização de prontuário, anamnese/evoluções, agenda,
 orçamentos, recebimentos e visualização do financeiro, estoque
 (produto, entrada, baixa, etiqueta), usuários e 2FA
 (ativar/desativar/resetar/recuperação), WhatsApp (resposta,
-triagem, automação, oportunidade, confirmações) e exportações.
+triagem, automação, oportunidade, confirmações), Pix (criação,
+baixa manual/webhook/conciliação, cancelamento), conciliação,
+NFS-e e assinaturas/aceites, e exportações.
 
 ### Exportação completa
 
 **Exportar dados** (menu, só admin) baixa
 `loddi-exportacao-AAAAMMDD-HHMM.zip` com CSVs (`;`, UTF-8) de
 pacientes, anamnese, agenda, evoluções, orçamentos e itens,
-pagamentos, produtos/lotes/movimentos de estoque, resumo das
+pagamentos, cobranças Pix, conciliação, NFS-e, assinaturas (sem
+token do link nem IP do aceite), produtos/lotes/movimentos de
+estoque, resumo das
 conversas de WhatsApp (sem o corpo das mensagens) e usuários (sem
 senhas nem segredos de 2FA), mais `metadados.json` com contagens.
 Valores monetários vão em centavos. A exportação fica registrada em
 auditoria. Serve para portabilidade/LGPD e cópia legível — **não**
 substitui o backup do banco.
 
+## Dinheiro/documento (Bloco 2)
+
+Pix, conciliação de extrato, NFS-e e assinatura/aceite eletrônico.
+Tudo funciona **sem contratar nada**: cada integração tem modo
+manual/fila e só chama provedor externo se as variáveis dele
+estiverem preenchidas no `.env` do servidor (nunca no código).
+Credenciais ficam só no `.env`; depois de editar, rode
+`docker compose up -d --build`.
+
+### Pix — modo manual (só a chave da clínica)
+
+1. No `.env`: `PIX_KEY=<chave Pix da clínica>` (CPF/CNPJ, e-mail,
+   telefone ou chave aleatória), `PIX_MERCHANT_NAME=<nome que
+   aparece no banco, até 25 caracteres>` e
+   `PIX_MERCHANT_CITY=<cidade, até 15>`.
+2. Suba o app e abra **Pix → Nova cobrança** (paciente/orçamento,
+   valor — vazio usa o saldo do orçamento —, vencimento, descrição).
+   O QR e o copia-e-cola (BR Code/EMV com CRC16) são gerados
+   localmente, sem rede.
+3. Envie ao paciente o **link compartilhável** da tela da cobrança
+   (ou imprima). Quando o dinheiro cair, baixe com **Confirmar
+   recebimento** (só admin/financeiro) ou pela conciliação do
+   extrato. A baixa cria o recebimento no financeiro uma única vez.
+
+Limitação do modo manual: o banco não avisa o sistema — a
+confirmação é humana ou pela conciliação. Cobrança vencida continua
+pagável pelo QR (o vencimento é informativo).
+
+### Pix — modo provedor (baixa automática por webhook)
+
+1. Contrate/tenha um provedor Pix (banco/PSP) com API e preencha
+   `PIX_PROVIDER=<nome>`, `PIX_API_URL=<base da API>`,
+   `PIX_API_TOKEN=<token>` e `PIX_WEBHOOK_SECRET=<segredo que você
+   inventa, ex.: openssl rand -hex 32>`.
+2. Cadastre no provedor o webhook
+   `https://sistema.loddi.com.br/webhooks/pix` (troque pelo seu
+   `PUBLIC_URL`) enviando o segredo no header `X-Webhook-Secret`
+   ou assinatura `X-Signature: sha256=<HMAC-SHA256 do corpo>`.
+   Sem `PIX_WEBHOOK_SECRET` o webhook fica desligado (503);
+   segredo errado é recusado (403) — fail-closed.
+3. Contrato genérico esperado da API (JSON, `Authorization:
+   Bearer <PIX_API_TOKEN>`): `POST {PIX_API_URL}/charges` com
+   `{txid, amount_cents, description, due_date, patient_name,
+   budget_id, webhook_url}` devolvendo `{id, status, payload}`
+   (copia-e-cola); `GET {PIX_API_URL}/charges/{id}` devolvendo
+   `{status}` (`paid` baixa); webhook `POST /webhooks/pix` com
+   `{txid ou id, status: "paid", amount_cents, endToEndId}`.
+   Se o seu provedor usa outro formato, é preciso um adaptador —
+   fale com quem mantém o código antes de contratar.
+4. Teste com uma cobrança de valor baixo: pague, confira a baixa
+   automática no financeiro e a auditoria. Webhook repetido não
+   duplica o recebimento; valor divergente é recusado (409).
+
+### Conciliação de recebimentos (OFX/CSV)
+
+**Conciliação** (só admin/financeiro): importe o extrato do banco
+em OFX ou CSV com cabeçalho `data;descricao;valor` (valor com sinal
+ou sufixo `D`/`C`). Reimportar o mesmo arquivo não duplica. Para
+cada crédito pendente o sistema sugere casamentos por valor, data e
+descrição (cobrança Pix pendente, orçamento com saldo ou
+recebimento já registrado); **Confirmar casamento** baixa/vincula o
+pagamento, **Ignorar** tira da lista (dá para reabrir). O topo
+mostra o relatório de pendentes/conciliados/ignorados.
+
+### NFS-e — fila manual ou provedor agregador
+
+1. Fila manual (sem contratar): **NFS-e → Enfileirar** a partir de
+   um pagamento/orçamento (tomador, serviço, valor, ISS %). Emita no
+   portal da prefeitura e registre o número em **Registrar manual**.
+   Configure os padrões no `.env`: `NFSE_ISS_PERCENT`,
+   `NFSE_SERVICE_CODE` (item da lista de serviços),
+   `NFSE_MUNICIPALITY_CODE` (código IBGE), 
+   `NFSE_SERVICE_DESCRIPTION`.
+2. Provedor agregador: preencha `NFSE_PROVIDER`, `NFSE_API_URL`,
+   `NFSE_API_TOKEN`, mais os dados fiscais da clínica
+   `NFSE_CLINIC_CNPJ` e `NFSE_CLINIC_MUNICIPAL_REGISTRATION`
+   (inscrição municipal) e os padrões acima. Contrato genérico
+   (JSON, Bearer): `POST {NFSE_API_URL}/invoices` devolvendo
+   `{id, status, number, verification_code, pdf_url}`;
+   `GET {NFSE_API_URL}/invoices/{id}`; `POST
+   {NFSE_API_URL}/invoices/{id}/cancel`. Status acompanhados:
+   pendente → enviada → autorizada (ou erro, com **Reenviar**), e
+   cancelada. Agregadores reais têm formatos próprios — confirme o
+   contrato/adaptador antes de contratar; a alíquota de ISS e o
+   código de serviço devem ser validados com a contabilidade.
+
+### Assinatura eletrônica / aceite registrado
+
+**Assinaturas**: crie o documento (termo de consentimento a partir
+do modelo, orçamento ou texto livre), copie o link de uso único
+(expira em `SIGNATURE_LINK_DAYS` dias, padrão 7) e envie ao
+paciente. Na página pública ele lê o documento, vê o hash SHA-256,
+digita nome/CPF e aceita; ficam registrados nome, CPF, data/hora,
+IP e navegador, com trilha de auditoria. Link usado/expirado/
+cancelado não aceita novo aceite; **Gerar novo link** invalida o
+anterior. Atenção: no modo interno isso é **aceite eletrônico
+registrado, não assinatura qualificada ICP-Brasil** (está escrito
+no documento e na tela) — valide o modelo do termo com o
+responsável técnico.
+
+Provedor externo de assinatura: preencha `SIGNATURE_PROVIDER`,
+`SIGNATURE_API_URL`, `SIGNATURE_API_TOKEN`. Contrato genérico
+(JSON, Bearer): `POST {SIGNATURE_API_URL}/documents` com título,
+conteúdo, hash e dados do assinante, devolvendo `{id, sign_url}` —
+o link do provedor aparece na tela do documento. Se o provedor
+falhar, o link de aceite interno é gerado mesmo assim e o erro fica
+registrado. O retorno de status do provedor (webhook) ainda não é
+automático: confira no provedor e, se preciso, cancele/reemita aqui.
+
 ## Perfis
 
 - **admin**: tudo, inclusive usuários
 - **recepção**: pacientes (cadastro), agenda, orçamentos, baixa de
-  estoque (não vê financeiro nem prontuário)
+  estoque, cobranças Pix e assinaturas (não vê financeiro,
+  conciliação, NFS-e nem prontuário; baixa de Pix é só
+  admin/financeiro)
 - **dentista**: agenda, pacientes, prontuário/evolução, orçamentos,
   baixa de estoque
-- **financeiro**: financeiro, estoque completo (produto/entrada),
-  orçamentos (não vê prontuário)
+- **financeiro**: financeiro, Pix, conciliação, NFS-e, assinaturas,
+  estoque completo (produto/entrada), orçamentos (não vê prontuário)
 
 Dentistas são usuários com perfil `dentista` (criados em Usuários);
 são eles que aparecem na agenda.
@@ -387,6 +526,11 @@ são eles que aparecem na agenda.
 - Sem odontograma visual, anexos de imagem/raio-X, prescrição/atestado
 - Sem pesquisa automática de preços/compras, TISS/guias, contas a
   pagar, parcelas/inadimplência, relatórios além do dashboard
+- Pix manual não tem confirmação automática do banco; provedores
+  Pix/NFS-e/assinatura usam contrato HTTP genérico documentado —
+  provedor real com formato próprio exige adaptador
+- Aceite eletrônico interno não é assinatura qualificada ICP-Brasil;
+  status de assinatura em provedor externo não volta por webhook
 - Sem Alembic: tabelas novas via `create_all` e colunas novas via
   migração leve idempotente na subida; backup antes de atualizar
 - Leitura de QR pela câmera depende do navegador (Chrome/Android com

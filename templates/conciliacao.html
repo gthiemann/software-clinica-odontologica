@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Conciliação de recebimentos</h1>
+<div class="grade-cards">
+  <div class="cartao numero"><span>{{ report.pendente.count }}</span>pendentes ({{ fmt_money(report.pendente.credits) }} em créditos)</div>
+  <div class="cartao numero"><span>{{ report.conciliado.count }}</span>conciliados ({{ fmt_money(report.conciliado.credits) }})</div>
+  <div class="cartao numero"><span>{{ report.ignorado.count }}</span>ignorados</div>
+</div>
+<section class="cartao nao-imprimir">
+  <h2>Importar extrato (OFX ou CSV)</h2>
+  <p class="mutado">CSV com cabeçalho <code>data;descricao;valor</code> (valor com sinal ou sufixo D/C). Reimportar o mesmo arquivo não duplica lançamentos.</p>
+  <form method="post" action="{{ url_for('reconciliation_import') }}" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="file" name="arquivo" accept=".ofx,.csv,text/csv" required>
+    <button class="primario" type="submit">Importar</button>
+  </form>
+  <p>
+    <a href="{{ url_for('reconciliation', status='pendente') }}">Pendentes</a> ·
+    <a href="{{ url_for('reconciliation', status='conciliado') }}">Conciliados</a> ·
+    <a href="{{ url_for('reconciliation', status='ignorado') }}">Ignorados</a> ·
+    <a href="{{ url_for('reconciliation', status='todos') }}">Todos</a>
+  </p>
+</section>
+<section class="cartao">
+{% if entries %}
+<table><tr><th>Data</th><th>Descrição</th><th>Valor</th><th>Status</th><th>Casamento sugerido / ação</th></tr>
+{% for e in entries %}
+<tr><td>{{ e.posted_at.strftime('%d/%m/%Y') }}</td>
+<td>{{ e.description }}<br><span class="mutado">{{ e.source_format }}{% if e.external_id %} · {{ e.external_id }}{% endif %}</span></td>
+<td>{{ fmt_money(e.amount_cents) }}</td>
+<td><span class="status {{ 'aprovado' if e.status=='conciliado' else '' }}">{{ e.status }}</span></td>
+<td>
+{% if e.status == 'pendente' %}
+  {% if suggestions.get(e.id) %}
+  <form method="post" action="{{ url_for('reconciliation_confirm', eid=e.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <select name="target">
+      {% for s in suggestions[e.id] %}<option value="{{ s.target }}">{{ s.label }}{% if s.reasons %} ({{ s.reasons }}){% endif %}</option>{% endfor %}
+    </select>
+    <button class="primario" type="submit">Confirmar casamento</button>
+  </form>
+  {% elif e.amount_cents > 0 %}<span class="mutado">Sem sugestão (valor não bate com cobrança/orçamento/recebimento em aberto).</span>
+  {% else %}<span class="mutado">Débito — não casa com recebimento.</span>{% endif %}
+  <form method="post" action="{{ url_for('reconciliation_ignore', eid=e.id) }}" style="margin-top:.3rem">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Ignorar</button>
+  </form>
+{% elif e.status == 'ignorado' %}
+  <form method="post" action="{{ url_for('reconciliation_reopen', eid=e.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Reabrir</button>
+  </form>
+{% elif e.matched_payment_id %}<span class="mutado">Pagamento #{{ e.matched_payment_id }}{% if e.matched_charge_id %} · cobrança Pix #{{ e.matched_charge_id }}{% endif %}</span>
+{% endif %}
+</td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhum lançamento neste filtro. Importe o extrato do banco acima.</p>{% endif %}
+</section>
+{% endblock %}

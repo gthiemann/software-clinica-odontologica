@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Assinaturas / aceites eletrônicos</h1>
+{% if provider_ready %}<p class="mutado">Modo provedor externo: {{ provider_name }} — o link de assinatura do provedor aparece na tela do documento (o aceite interno continua como reserva).</p>
+{% else %}<p class="mutado">{{ disclaimer }}</p>{% endif %}
+<section class="cartao nao-imprimir">
+  <h2>Novo documento assinável</h2>
+  <form method="post" action="{{ url_for('signature_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Paciente
+        <select name="patient_id" required>
+          <option value="">— selecione —</option>
+          {% for p in patients %}<option value="{{ p.id }}" {% if pre_budget and pre_budget.patient_id==p.id %}selected{% endif %}>{{ p.name }}</option>{% endfor %}
+        </select></label>
+      <label>Tipo
+        <select name="kind">{% for k, label in kinds.items() %}<option value="{{ k }}" {% if pre_budget and k=='orcamento' %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+      <label>Orçamento (p/ tipo orçamento)
+        <select name="budget_id">
+          <option value="">— sem orçamento —</option>
+          {% for b in budgets %}<option value="{{ b.id }}" {% if pre_budget and pre_budget.id==b.id %}selected{% endif %}>#{{ b.id }} {{ b.patient.name }} — {{ fmt_money(b.total_cents) }}</option>{% endfor %}
+        </select></label>
+    </div>
+    <label>Título (opcional) <input name="title"></label>
+    <label>Texto do documento (vazio = modelo do tipo escolhido; adapte e valide com o responsável técnico)
+      <textarea name="content" rows="6"></textarea></label>
+    <button class="primario" type="submit">Criar e gerar link</button>
+  </form>
+</section>
+<section class="cartao">
+{% if docs %}
+<table><tr><th>#</th><th>Documento</th><th>Paciente</th><th>Status</th><th>Criado</th><th></th></tr>
+{% for d in docs %}
+<tr><td>{{ d.id }}</td><td>{{ d.title }}<br><span class="mutado">{{ kinds[d.kind] }} · {{ d.provider }}</span></td>
+<td>{{ d.patient.name if d.patient else '—' }}</td>
+<td><span class="status {{ 'aprovado' if d.display_status=='assinado' else 'recusado' if d.display_status in ['cancelado','expirado'] else '' }}">{{ d.display_status }}</span></td>
+<td>{{ d.created_at|localtime('%d/%m/%Y') }}</td>
+<td><a href="{{ url_for('signature_detail', did=d.id) }}">abrir</a></td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhum documento assinável ainda.</p>{% endif %}
+</section>
+{% endblock %}

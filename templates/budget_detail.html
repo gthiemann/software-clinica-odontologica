@@ -22,5 +22,8 @@
     <button type="submit">Atualizar status</button>
   </form>
   <button class="nao-imprimir" onclick="window.print()">Imprimir</button>
+  <a class="botao nao-imprimir" href="{{ url_for('pix_list', orcamento=b.id) }}">Cobrar via Pix</a>
+  <a class="botao nao-imprimir" href="{{ url_for('signatures', orcamento=b.id) }}">Assinatura do orçamento</a>
+  {% if user.role in ['admin','financeiro'] %}<a class="botao nao-imprimir" href="{{ url_for('nfse_list') }}">NFS-e</a>{% endif %}
 </section>
 {% endblock %}

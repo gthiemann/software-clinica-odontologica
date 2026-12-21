@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Cobrança Pix — {{ clinic }}{% endblock %}
+{% block content %}
+<section class="cartao" style="max-width:560px;margin:2rem auto;text-align:center">
+  <h1>{{ clinic }}</h1>
+  <p>Cobrança Pix de <strong>{{ fmt_money(c.amount_cents) }}</strong>
+  {% if c.due_date %}<br>Vencimento: {{ c.due_date.strftime('%d/%m/%Y') }}{% endif %}</p>
+  {% if c.description %}<p class="mutado">{{ c.description }}</p>{% endif %}
+  {% if c.status == 'paga' %}
+    <p>✅ Pagamento já confirmado. Obrigado!</p>
+  {% elif c.status == 'cancelada' %}
+    <p>Esta cobrança foi cancelada. Fale com a clínica se precisar de uma nova.</p>
+  {% elif qr_svg %}
+    <div>{{ qr_svg|safe }}</div>
+    <label style="text-align:left">Pix copia e cola
+      <textarea readonly rows="4" onclick="this.select()">{{ c.payload }}</textarea></label>
+    <p class="mutado">Confira o nome da clínica e o valor no app do seu banco antes de confirmar.</p>
+  {% else %}
+    <p>Cobrança indisponível no momento. Fale com a clínica.</p>
+  {% endif %}
+</section>
+{% endblock %}

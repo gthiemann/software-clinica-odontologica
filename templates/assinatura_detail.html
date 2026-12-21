@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ d.title }}</h1>
+<section class="cartao">
+  <p>{{ kinds[d.kind] }} · Paciente: {{ d.patient.name if d.patient else '—' }}
+  {% if d.budget_id %}· Orçamento <a href="{{ url_for('budget_detail', bid=d.budget_id) }}">#{{ d.budget_id }}</a>{% endif %}
+  · Status: <span class="status {{ 'aprovado' if d.display_status=='assinado' else 'recusado' if d.display_status in ['cancelado','expirado'] else '' }}">{{ d.display_status }}</span>
+  · Modo: {{ d.provider }}</p>
+  <p class="mutado">Hash SHA-256 do documento: <code>{{ d.content_hash }}</code></p>
+  {% if d.provider_error %}<div class="alerta erro">Provedor externo: {{ d.provider_error }}</div>{% endif %}
+  {% if one_time_link and d.display_status == 'pendente' %}
+  <div class="alerta ok nao-imprimir">Link de assinatura (uso único, expira em {{ d.token_expires_at|localtime }}; aparece só agora — copie e envie ao paciente):
+    <input readonly value="{{ one_time_link }}" onclick="this.select()"></div>
+  {% endif %}
+  {% if d.external_url and d.display_status == 'pendente' %}
+  <p class="nao-imprimir">Link do provedor externo: <input readonly value="{{ d.external_url }}" onclick="this.select()"></p>
+  {% endif %}
+  <pre style="white-space:pre-wrap;font:inherit;background:#f4f7f9;padding:1rem;border-radius:8px">{{ d.content }}</pre>
+  {% if d.status == 'assinado' %}
+  <p>✅ Aceite registrado por <strong>{{ d.signer_name }}</strong> (CPF {{ d.signer_cpf }})
+  em {{ d.signed_at|localtime }} · IP {{ d.signed_ip }}<br>
+  <span class="mutado">{{ d.signed_user_agent }}</span></p>
+  <p class="mutado">{{ disclaimer }}</p>
+  {% endif %}
+  <div class="nao-imprimir" style="display:flex;gap:.5rem;flex-wrap:wrap">
+    <button onclick="window.print()">Imprimir</button>
+    {% if d.display_status in ['pendente','expirado'] %}
+    <form method="post" action="{{ url_for('signature_regenerate', did=d.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Gerar novo link (invalida o anterior)</button></form>
+    <form method="post" action="{{ url_for('signature_cancel', did=d.id) }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Cancelar documento</button></form>
+    {% endif %}
+  </div>
+</section>
+<section class="cartao">
+  <h2>Trilha de auditoria</h2>
+  {% if trail %}<table><tr><th>Quando</th><th>Ação</th><th>Detalhes</th></tr>
+  {% for a in trail %}<tr><td>{{ a.created_at|localtime }}</td><td>{{ a.action }}</td><td>{{ a.details }}</td></tr>{% endfor %}
+  </table>{% else %}<p>Sem registros.</p>{% endif %}
+</section>
+{% endblock %}

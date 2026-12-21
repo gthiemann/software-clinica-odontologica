@@ -1,6 +1,9 @@
 {% extends "base.html" %}
 {% block content %}
 <h1>Financeiro — recebimentos</h1>
+<p class="nao-imprimir"><a href="{{ url_for('pix_list') }}">Cobranças Pix</a> ·
+<a href="{{ url_for('reconciliation') }}">Conciliação de extrato</a> ·
+<a href="{{ url_for('nfse_list') }}">NFS-e</a></p>
 <form class="busca" method="get">
   <input type="month" name="mes" value="{{ month }}">
   <button type="submit">Ver mês</button>
@@ -44,7 +47,8 @@
 <tr><td>{{ p.paid_at.strftime('%d/%m/%Y') }}</td>
 <td><a href="{{ url_for('patient_detail', pid=p.patient_id) }}">{{ p.patient.name }}</a></td>
 <td>{% if p.budget_id %}<a href="{{ url_for('budget_detail', bid=p.budget_id) }}">#{{ p.budget_id }}</a>{% endif %}</td>
-<td>{{ p.method }}</td><td>{{ fmt_money(p.amount_cents) }}</td><td>{{ p.notes }}</td></tr>
+<td>{{ p.method }}</td><td>{{ fmt_money(p.amount_cents) }}</td><td>{{ p.notes }}
+<a class="nao-imprimir" href="{{ url_for('nfse_list', pagamento=p.id) }}">emitir NFS-e</a></td></tr>
 {% endfor %}</table>
 {% else %}<p>Nenhum recebimento neste mês.</p>{% endif %}
 </section>

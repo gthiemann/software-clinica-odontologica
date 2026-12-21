@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}{{ d.title }} — {{ clinic }}{% endblock %}
+{% block content %}
+<section class="cartao" style="max-width:760px;margin:2rem auto">
+  <h1>{{ d.title }}</h1>
+  <p class="mutado">{{ clinic }} · Hash SHA-256 do documento: <code>{{ d.content_hash }}</code></p>
+  <pre style="white-space:pre-wrap;font:inherit;background:#f4f7f9;padding:1rem;border-radius:8px">{{ d.content }}</pre>
+  {% if state == 'assinado' %}
+    <p>✅ Aceite já registrado{% if d.signed_at %} em {{ d.signed_at|localtime }}{% endif %} por {{ d.signer_name }}. Este link é de uso único e não aceita nova assinatura.</p>
+    <p class="mutado">{{ disclaimer }}</p>
+  {% elif state == 'expirado' %}
+    <p>Este link expirou ou foi cancelado. Peça um novo link à clínica.</p>
+  {% else %}
+    <p class="mutado">{{ disclaimer }}</p>
+    <form method="post">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <label>Nome completo <input name="signer_name" required autocomplete="name"></label>
+      <label>CPF <input name="signer_cpf" required inputmode="numeric" placeholder="000.000.000-00"></label>
+      <label style="display:flex;gap:.5rem;align-items:flex-start">
+        <input type="checkbox" name="aceite" value="1" required style="width:auto;margin-top:.3rem">
+        <span>Li o documento acima e aceito/consinto com o seu conteúdo.</span></label>
+      <button class="primario" type="submit">Assinar (aceite eletrônico)</button>
+    </form>
+  {% endif %}
+</section>
+{% endblock %}

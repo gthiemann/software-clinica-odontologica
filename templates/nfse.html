@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>NFS-e — fila de emissão</h1>
+{% if provider_ready %}<p class="mutado">Modo provedor: {{ provider_name }} (envio/consulta/cancelamento pela API configurada).</p>
+{% else %}<div class="alerta erro">Sem provedor NFS-e configurado (<code>NFSE_PROVIDER/NFSE_API_URL/NFSE_API_TOKEN</code>): as notas ficam em fila manual — emita no portal da prefeitura e registre o número aqui.</div>{% endif %}
+<section class="cartao nao-imprimir">
+  <h2>Enfileirar NFS-e</h2>
+  <form method="post" action="{{ url_for('nfse_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Paciente
+        <select name="patient_id">
+          <option value="">— selecione —</option>
+          {% for p in patients %}<option value="{{ p.id }}" {% if pre_payment and pre_payment.patient_id==p.id %}selected{% endif %}>{{ p.name }}</option>{% endfor %}
+        </select></label>
+      <label>Pagamento (opcional)
+        <select name="payment_id">
+          <option value="">— sem pagamento —</option>
+          {% for pay in payments %}<option value="{{ pay.id }}" {% if pre_payment and pre_payment.id==pay.id %}selected{% endif %}>#{{ pay.id }} {{ pay.patient.name }} — {{ fmt_money(pay.amount_cents) }} em {{ pay.paid_at.strftime('%d/%m/%Y') }}</option>{% endfor %}
+        </select></label>
+      <label>Orçamento (opcional)
+        <select name="budget_id">
+          <option value="">— sem orçamento —</option>
+          {% for b in budgets %}<option value="{{ b.id }}">#{{ b.id }} {{ b.patient.name }} — {{ fmt_money(b.total_cents) }}</option>{% endfor %}
+        </select></label>
+    </div>
+    <div class="linha">
+      <label>Valor (R$) <input name="amount" placeholder="valor do pagamento/orçamento" inputmode="decimal"></label>
+      <label>ISS (%) <input name="iss_percent" value="{{ default_iss }}" placeholder="ex.: 2" inputmode="decimal"></label>
+      <label>CPF/CNPJ do tomador <input name="taker_document" placeholder="usa o CPF do paciente se vazio"></label>
+    </div>
+    <div class="linha">
+      <label>Tomador (nome) <input name="taker_name" placeholder="usa o paciente se vazio"></label>
+      <label>E-mail do tomador <input name="taker_email" type="email"></label>
+      <label>Descrição do serviço <input name="service_description" value="{{ default_service }}"></label>
+    </div>
+    <button class="primario" type="submit">Enfileirar</button>
+  </form>
+  <p>{% for s in statuses %}<a href="{{ url_for('nfse_list', status=s) }}">{{ s }}</a>{% if not loop.last %} · {% endif %}{% endfor %} · <a href="{{ url_for('nfse_list') }}">todas</a></p>
+</section>
+<section class="cartao">
+{% if invoices %}
+<table><tr><th>#</th><th>Tomador</th><th>Serviço</th><th>Valor / ISS</th><th>Status</th><th>Ações</th></tr>
+{% for i in invoices %}
+<tr><td>{{ i.id }}</td>
+<td>{{ i.taker_name }}<br><span class="mutado">{{ i.taker_document }}{% if i.number %} · NFS-e nº {{ i.number }}{% endif %}{% if i.verification_code %} · cód. {{ i.verification_code }}{% endif %}</span></td>
+<td>{{ i.service_description }}<br><span class="mutado">{{ i.provider }}{% if i.attempts %} · {{ i.attempts }} tentativa(s){% endif %}</span>
+{% if i.error_message %}<br><span class="mutado">{{ i.error_message }}</span>{% endif %}
+{% if i.document_url %}<br><a href="{{ i.document_url }}" target="_blank" rel="noopener">documento</a>{% endif %}</td>
+<td>{{ fmt_money(i.amount_cents) }}<br><span class="mutado">ISS {{ i.iss_rate_bps/100 }}% = {{ fmt_money(i.iss_cents) }}</span></td>
+<td><span class="status {{ 'aprovado' if i.status=='autorizada' else 'recusado' if i.status in ['erro','cancelada'] else '' }}">{{ i.status }}</span></td>
+<td>
+  {% if i.status in ['pendente','erro','enviada'] %}
+  <form method="post" action="{{ url_for('nfse_send', iid=i.id) }}" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">{{ 'Reenviar' if i.status=='erro' else 'Enviar' }}</button></form>
+  {% if i.provider_id %}<form method="post" action="{{ url_for('nfse_query', iid=i.id) }}" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Consultar</button></form>{% endif %}
+  <form method="post" action="{{ url_for('nfse_manual_number', iid=i.id) }}" class="inline">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input name="number" placeholder="nº manual" size="10">
+    <input name="verification_code" placeholder="cód. verificação" size="12">
+    <button type="submit">Registrar manual</button>
+  </form>
+  {% endif %}
+  {% if i.status != 'cancelada' %}
+  <form method="post" action="{{ url_for('nfse_cancel', iid=i.id) }}" class="inline"><input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Cancelar</button></form>
+  {% endif %}
+</td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhuma NFS-e neste filtro.</p>{% endif %}
+</section>
+{% endblock %}
