@@ -38,6 +38,29 @@
   {% else %}<p>Nenhuma evolução registrada.</p>{% endif %}
 </section>
 
+<section class="cartao" id="ia-pop">
+  <h3>IA assistiva e checklists POP</h3>
+  <p class="mutado">⚠️ A IA gera só rascunho de evolução a partir das suas
+  notas — nada entra no prontuário sem revisão e aprovação humana.
+  <a href="{{ url_for('ai_home') }}">Rascunhos de IA</a> ·
+  <a href="{{ url_for('pops_home') }}">Biblioteca de POPs</a>
+  (minutas aguardando validação do RT).</p>
+  <form method="post" action="{{ url_for('ai_evolution_draft') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="patient_id" value="{{ p.id }}">
+    <label>Notas para o rascunho de evolução
+    <textarea name="notes" placeholder="O que foi feito, materiais, orientações…"></textarea></label>
+    <button type="submit">Gerar rascunho para revisão</button>
+  </form>
+  {% if pop_runs %}
+  <h4>Checklists POP deste paciente</h4>
+  <table><tr><th>Área</th><th>Checklist</th><th>Itens</th><th>Status</th><th></th></tr>
+  {% for r in pop_runs %}<tr><td>{{ r.area_label }}</td><td>{{ r.title }}</td>
+  <td>{{ r.done_count }}/{{ r.items|length }}</td><td>{{ r.status }}</td>
+  <td><a href="{{ url_for('pop_checklist_detail', rid=r.id) }}">abrir</a></td></tr>{% endfor %}</table>
+  {% endif %}
+</section>
+
 <section class="cartao" id="anexos">
   <h3>Anexos do prontuário</h3>
   <p class="mutado">Foto, radiografia, documento ou exame — JPG, PNG, WebP, PDF ou

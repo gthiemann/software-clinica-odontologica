@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ area.label }}</h1>
+<div class="alerta erro">{{ pop_status }} · {{ area.decisions_rt }} marcação(ões)
+<code>[DECISÃO RT]</code> em aberto neste documento.</div>
+<p><a href="{{ url_for('pops_home') }}">← biblioteca de POPs</a></p>
+
+<section class="cartao">
+<h2>Checklists executáveis ({{ area.checklists|length }})</h2>
+{% if area.checklists %}
+{% for checklist in area.checklists %}
+<article>
+<h3>{{ checklist.title }} <span class="mutado">({{ checklist['itens']|length }} itens)</span></h3>
+<ul>{% for item in checklist['itens'] %}<li>☐ {{ item }}</li>{% endfor %}</ul>
+{% if can_run %}
+<form method="post" action="{{ url_for('pop_checklist_new', slug=area.slug) }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="checklist_index" value="{{ loop.index0 }}">
+  <div class="linha">
+    <label>Paciente (opcional) <select name="patient_id">
+      <option value="">— sem paciente (rotina) —</option>
+      {% for p in patients %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}
+    </select></label>
+    <label>Atendimento (opcional) <select name="appointment_id">
+      <option value="">— nenhum —</option>
+      {% for a in appointments %}<option value="{{ a.id }}">{{ a.starts_at.strftime('%d/%m %H:%M') }} · {{ a.patient.name }} · {{ a.procedure }}</option>{% endfor %}
+    </select></label>
+  </div>
+  <button class="primario" type="submit">Executar este checklist</button>
+  <span class="mutado">Concluir com paciente registra no prontuário (dentista/admin).</span>
+</form>
+{% endif %}
+</article>
+{% endfor %}
+{% else %}<p>Nenhum checklist estruturado neste documento.</p>{% endif %}
+</section>
+
+<section class="cartao">
+<h2>Modelos / formulários</h2>
+{% if area.models %}<h3>No texto do POP</h3>
+<ul>{% for m in area.models %}<li>{{ m }}</li>{% endfor %}</ul>{% endif %}
+{% if area.models_word %}<h3>Documentos Word individuais (fora do sistema)</h3>
+<ul>{% for m in area.models_word %}<li><code>{{ m }}</code></li>{% endfor %}</ul>{% endif %}
+{% if area.documents_word %}<p class="mutado">Total de documentos Word da área:
+{{ area.documents_word|length }} (governança, POPs, checklists, modelos e
+referências) — também minutas aguardando RT.</p>{% endif %}
+</section>
+
+<section class="cartao">
+<h2>Texto completo</h2>
+<nav><ul>{% for s in area.sections %}<li>{{ s }}</li>{% endfor %}</ul></nav>
+<hr>
+<div class="pop-texto">{{ html|safe }}</div>
+</section>
+{% endblock %}

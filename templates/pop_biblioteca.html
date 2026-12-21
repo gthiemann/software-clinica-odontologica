@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>POPs e protocolos clínicos</h1>
+<div class="alerta erro">{{ pop_status }}. Decisões marcadas
+<code>[DECISÃO RT]</code> seguem em aberto até a assinatura da versão 1.0.</div>
+<form method="get" action="{{ url_for('pops_home') }}">
+  <div class="linha">
+    <label>Buscar na biblioteca <input name="q" value="{{ q }}" placeholder="ex.: esterilização, consentimento, avulsão…"></label>
+  </div>
+  <button class="primario" type="submit">Buscar</button>
+</form>
+{% if q %}
+<section class="cartao"><h2>Resultados para “{{ q }}” ({{ results|length }})</h2>
+{% if results %}<ul>
+{% for r in results %}<li><a href="{{ url_for('pop_detail', slug=r.area.slug) }}">{{ r.area.label }}</a>
+— {{ r.section }}{% if r.snippet %}<br><span class="mutado">…{{ r.snippet }}…</span>{% endif %}</li>{% endfor %}
+</ul>{% else %}<p>Nada encontrado.</p>{% endif %}</section>
+{% endif %}
+<section class="cartao">
+<h2>Biblioteca — 13 áreas</h2>
+<table><tr><th>Área</th><th>Seções</th><th>Checklists executáveis</th>
+<th>Modelos/formulários</th><th>Decisões RT</th><th></th></tr>
+{% for a in areas %}
+<tr><td><strong>{{ a.label }}</strong>{% if not a.available %} <span class="status faltou">arquivo ausente</span>{% endif %}</td>
+<td>{{ a.sections|length }}</td><td>{{ a.checklists|length }}</td>
+<td>{{ a.models|length + a.models_word|length }}</td>
+<td>{{ a.decisions_rt }}</td>
+<td><a href="{{ url_for('pop_detail', slug=a.slug) }}">ler / executar</a></td></tr>
+{% endfor %}</table>
+<p class="mutado">Minuta aguardando RT em todas as áreas. Os documentos Word
+individuais ficam fora do sistema; aqui entram o texto completo, os checklists
+executáveis e a lista de modelos/formulários.</p>
+</section>
+<section class="cartao">
+<h2>Checklists recentes</h2>
+{% if runs %}<table><tr><th>#</th><th>Área</th><th>Checklist</th><th>Paciente</th>
+<th>Responsável</th><th>Itens</th><th>Status</th><th></th></tr>
+{% for r in runs %}<tr><td>{{ r.id }}</td><td>{{ r.area_label }}</td><td>{{ r.title }}</td>
+<td>{{ r.patient.name if r.patient else '—' }}</td>
+<td>{{ r.responsible.name if r.responsible else '' }}</td>
+<td>{{ r.done_count }}/{{ r.items|length }}</td><td><span class="status">{{ r.status }}</span></td>
+<td><a href="{{ url_for('pop_checklist_detail', rid=r.id) }}">abrir</a></td></tr>{% endfor %}
+</table>{% else %}<p>Nenhum checklist executado ainda.</p>{% endif %}
+</section>
+{% endblock %}

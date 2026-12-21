@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Checklist — {{ run.title }}</h1>
+<div class="alerta erro">{{ pop_status }}</div>
+<p><a href="{{ url_for('pop_detail', slug=run.area) }}">← {{ run.area_label }}</a> ·
+Status <span class="status">{{ run.status }}</span> ·
+{{ run.done_count }}/{{ run.items|length }} itens ·
+Responsável: {{ run.responsible.name if run.responsible else '—' }}
+{% if run.patient %} · Paciente: <a href="{{ url_for('patient_detail', pid=run.patient_id) }}">{{ run.patient.name }}</a>{% endif %}
+{% if run.appointment %} · Atendimento {{ run.appointment.starts_at.strftime('%d/%m/%Y %H:%M') }}{% endif %}
+{% if run.completed_at %} · Concluído {{ run.completed_at|localtime }} por {{ run.completer.name if run.completer else '' }}{% endif %}
+{% if run.evolution_id %} · Registrado no prontuário (evolução #{{ run.evolution_id }}){% endif %}
+</p>
+<section class="cartao">
+{% if run.status == 'aberta' and can_run %}
+<form method="post" action="{{ url_for('pop_checklist_save', rid=run.id) }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  {% for item in run.items %}
+  <p><label><input type="checkbox" name="done" value="{{ item.id }}" {% if item.done %}checked{% endif %}>
+  {{ item.text }}</label>
+  {% if item.done_by %}<span class="mutado">({{ item.doer.name }} {{ item.done_at|localtime('%d/%m %H:%M') }})</span>{% endif %}
+  <input name="notes_{{ item.id }}" value="{{ item.notes }}" placeholder="observação do item" size="28"></p>
+  {% endfor %}
+  <div class="linha">
+    <label>Responsável <select name="responsible_id">
+      {% for u in staff %}<option value="{{ u.id }}" {% if run.responsible_id == u.id %}selected{% endif %}>{{ u.name }} ({{ roles[u.role] }})</option>{% endfor %}
+    </select></label>
+  </div>
+  <label>Observações gerais <textarea name="notes">{{ run.notes }}</textarea></label>
+  <button class="primario" type="submit">Salvar itens</button>
+</form>
+<hr>
+<form method="post" action="{{ url_for('pop_checklist_complete', rid=run.id) }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Justificativa (só se concluir com item pendente)
+  <input name="justification" placeholder="motivo do item não executado"></label>
+  <button class="primario" type="submit">Concluir checklist{% if run.patient_id %} e registrar no prontuário{% endif %}</button>
+</form>
+<form method="post" action="{{ url_for('pop_checklist_cancel', rid=run.id) }}"
+      onsubmit="return confirm('Cancelar este checklist?')">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Cancelar checklist</button>
+</form>
+{% else %}
+<ul>{% for item in run.items %}
+<li>{{ '☑' if item.done else '☐' }} {{ item.text }}
+{% if item.notes %}— {{ item.notes }}{% endif %}
+{% if item.done_by %}<span class="mutado">({{ item.doer.name }} {{ item.done_at|localtime('%d/%m %H:%M') }})</span>{% endif %}</li>
+{% endfor %}</ul>
+{% if run.notes %}<p><strong>Observações:</strong> {{ run.notes }}</p>{% endif %}
+{% endif %}
+</section>
+{% endblock %}

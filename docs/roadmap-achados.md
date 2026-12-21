@@ -1049,3 +1049,248 @@ nova em tabela existente), idempotente em PostgreSQL/SQLite.
 4. Opcional: instalar Pillow na imagem para miniaturas reais se o
    prontuário ficar pesado com muitas fotos (mudança de
    `requirements.txt`/Dockerfile, não feita neste bloco).
+
+## Bloco 6 — Preços, POPs, BI e IA assistiva (2026-12-21, final)
+
+### Achado inicial
+
+- Base: Blocos 1–5 entregues, **92 testes verdes** (conferido no
+  início), `app.py` com 8.193 linhas. Não havia histórico de preços
+  (só custo do lote), POPs viviam fora do sistema (13 fontes Markdown
+  + 188 Word nas pastas `pop-*/`), relatórios eram o dashboard e os
+  alertas de convênio/CRM no menu, e IA era só o ponto de extensão
+  desligado do WhatsApp (`llm_reply`).
+- As fontes Markdown já traziam checklists estruturados (`- [ ]` /
+  `- ☐` em seção própria) e modelos em subseções — deu para indexar
+  sem reescrever conteúdo: 63 checklists executáveis, 409 itens,
+  66 modelos no texto e 66 Word listados, 259 marcações `[DECISÃO RT]`
+  somadas nas 13 áreas.
+
+### Implementado
+
+**1. Pesquisa de preços ligada ao estoque QR** (`/precos`,
+admin/financeiro):
+
+- Tabelas `price_sources` e `price_observations`. Histórico por
+  produto com origem (manual, **cotação de representante**, CSV,
+  coleta de URL), preço+frete, fornecedor, data, validade e URL;
+  **última compra** = lote mais recente com custo, média = todos os
+  lotes (o QR/etiqueta continua sendo o lote).
+- **Painel de oportunidades**: melhor preço fresco
+  (`PRICE_OBSERVATION_MAX_AGE_DAYS`, padrão 90, validade respeitada)
+  pelo menos `PRICE_OPPORTUNITY_THRESHOLD_PERCENT` (padrão 10%)
+  abaixo da última compra, com queda % vs última e vs média,
+  economia/unidade e saldo/mínimo; **aproveitada/ignorada** (e
+  reabrir) tira do painel. **Estoque mínimo com melhor preço
+  conhecido** na tela de Estoque e no BI.
+- **Importação CSV** `produto;preco;fornecedor;data;url;frete;validade`
+  (nome exato ou id; linha errada é listada e não entra).
+- **Coleta automática desligada por padrão e por fonte**: fonte
+  cadastrada (URL + regex simples grupo 1, ou primeiro "R$ …") só
+  coleta **ativa + termos confirmados** na tela; timeout
+  (`PRICE_COLLECT_TIMEOUT`), erro registrado na fonte, URL
+  local/privada recusada (SSRF básico), observação gravada com
+  auditoria. Lote pelo cron: `python app.py precos-coletar`.
+  Respeito a termos é decisão registrada da clínica, não presumida.
+
+**2. POPs/checklists embutidos** (`/pops`):
+
+- `scripts/importar_pops.py <pasta-fonte>` copia os 13
+  `protocolos-*-pop.md` para `repo/pops/<area>.md` e gera
+  `pops/indice.json` com os nomes dos Word (modelos/checklists) —
+  **sem .docx no repo/imagem**; Dockerfile faz `COPY pops ./pops`.
+  `POPS_DIR` permite apontar outra pasta.
+- Biblioteca indexada (seções, checklists, modelos, contagem de
+  `[DECISÃO RT]`), busca por texto, leitura completa renderizada no
+  servidor (Markdown→HTML mínimo com escape total, sem CDN).
+  **Status "minuta aguardando validação/assinatura do RT" visível**
+  na biblioteca, na área, no checklist e no registro do prontuário.
+- **Checklist executável** (`pop_checklist_runs/items`): iniciar da
+  área com paciente/atendimento opcionais (atendimento de outro
+  paciente é recusado), itens marcáveis com quem/quando e observação
+  por item, responsável editável, concluir (pendência exige
+  justificativa) ou cancelar. Com paciente, só **dentista/admin**
+  conclui e vira **evolução no prontuário** + auditoria; rotina sem
+  paciente a recepção conclui. Leitura dos POPs: todos os perfis.
+
+**3. BI/alertas acionáveis** (`/bi`):
+
+- Faltas/no-show 90 dias com taxa, orçamentos parados, conversão do
+  funil por etapa, ocupação da agenda 7/30 dias (minutos ÷ 8h/dia
+  útil/dentista, aproximação declarada), recall devido.
+- Admin/financeiro: glosas a vencer/vencidas, autorizações vencendo,
+  estoque mínimo com melhor preço, lotes vencendo (`BI_EXPIRY_DAYS`),
+  oportunidades de preço e **fluxo de caixa 30/60/90** (recebido,
+  a receber de aprovados menos recebimentos vinculados, convênio
+  pendente das guias pronta/enviada/parcial/glosada).
+- Cada alerta com **link de ação**. **Dentista vê só o seu**
+  (atendimentos/orçamentos/pacientes dele; sem financeiro, convênio
+  nem estoque); recepção recebe 403.
+
+**4. IA assistiva com revisão humana** (`/ia`):
+
+- Tabela `ai_drafts`: rascunho de **evolução** das notas digitadas,
+  **resumo de conversa WhatsApp** e **triagem sugerida** (botões na
+  conversa). **Aprovação humana obrigatória** com edição do texto
+  final e confirmação de revisão; sem isso nada é aplicado.
+  Evolução aprovada vira evolução; triagem aprovada atualiza a
+  demanda (categoria/prioridade/resumo parseados das linhas);
+  resumo aprovado só fica registrado. **Nunca envia mensagem nem
+  diagnostica.** Aviso visível em todas as telas.
+- Provedor por env (`AI_PROVIDER/API_URL/API_KEY/MODEL/TIMEOUT`),
+  cliente genérico **OpenAI-compatível** (`POST /chat/completions`)
+  reusando `provider_http_json`. **Desligada sem chave** com mensagem
+  clara e **fallback de modelo local** (template que estrutura as
+  notas / regras de intenção existentes na triagem). Uso auditado
+  sem gravar a chave (banco, auditoria, tela e exportação conferidos
+  em teste). Rascunho é do autor (admin vê todos); financeiro 403.
+
+**Auditoria/exportação**: auditados registrar/importar/coletar preço,
+status de oportunidade, fonte ativar/desativar, visualizar POP,
+iniciar/salvar/concluir/cancelar checklist, visualizar BI e
+gerar/aprovar/rejeitar rascunho de IA. Exportação ganhou
+`precos_fontes.csv`, `precos_observacoes.csv`, `pop_checklists.csv`,
+`pop_checklist_itens.csv` e `ia_rascunhos.csv`. Menu ganhou
+Preços/POPs/BI/IA assistiva por perfil. Sem dependência nova, sem
+tocar `site/` nem `whatsapp_gateway/`, migração só por `create_all`
+das 5 tabelas novas (idempotente; conferida sobre cópia do
+`clinica.db` local). README ganhou a seção do Bloco 6 (ativação,
+termos de coleta, LGPD da IA), `.env.example`/`docker-compose.yml`
+com as variáveis novas.
+
+### Self-tests (números)
+
+- Antes: **92 testes verdes**. Depois: **108 verdes** (92 + 16 novos
+  em `tests/test_roadmap6_final.py`), suíte completa em ~68 s.
+- Novos cobrem: cotação de representante virando oportunidade
+  (-20% vs última compra, limiar respeitado abaixo dele),
+  aproveitada/ignorada, melhor preço no alerta de mínimo do estoque,
+  CSV com linha errada recusada, fonte desligada não coleta (sem
+  rede), ativar sem termos recusado, coleta mockada gravando
+  observação e falha registrando erro, extrator de preço e recusa
+  SSRF, biblioteca POP 13 áreas indexada (checklists/modelos/RT),
+  busca e minuta visível, checklist vinculado gerando evolução no
+  prontuário, conclusão parcial sem justificativa recusada, recepção
+  não conclui com paciente, BI admin (faltas, parado, glosa, fluxo
+  30/60/90 com valores conferidos, mínimo/validade, conversão,
+  ocupação, recall), BI dentista só o seu e recepção 403 em
+  BI/Preços, IA desligada com template e aprovação sem revisão
+  recusada, IA ligada com mock HTTP (payload/modelo conferidos,
+  chave ausente de banco/auditoria/tela), resumo que não envia nada,
+  triagem que só vira demanda após aprovação, rejeição sem efeito,
+  financeiro 403 na IA e rascunho alheio 403, exportação com os 5
+  CSVs novos e sem chave.
+- Smoke HTTP em servidor real (SQLite temporário): `/saude`, login,
+  `/`, `/agenda`, `/pacientes`, `/orcamentos`, `/estoque`, `/precos`,
+  `/pops`, `/pops/urgencias`, `/bi`, `/ia`, `/whatsapp`,
+  `/financeiro`, `/exportar` todos 200; fluxo produto→lote→cotação
+  mostrando "Oportunidades de compra (1)" e checklist de rotina
+  criado pela tela.
+
+### Bugs achados/corrigidos
+
+- Template do POP quebrava com `checklist.items` (colisão com o
+  método `dict.items` do Jinja): chave renomeada para `itens` no
+  parser/rotas/template — pego no smoke antes dos testes.
+- Radiologia lista os modelos como seções `## … MOD-RAD-01` (sem
+  seção "Modelos"): parser passou a reconhecer `MOD-XX-NN` no título
+  da seção; todas as 13 áreas agora listam modelos.
+- Nenhum bug de regressão: os 92 testes anteriores seguiram verdes
+  sem alteração.
+
+### Decisões
+
+- **Coleta web opt-in por fonte com termos confirmados**, não um
+  crawler genérico: o risco jurídico/operacional (termos do site,
+  apresentação diferente, preço de vitrine ≠ preço negociado) fica
+  com registro manual/CSV/representante como caminho principal e a
+  coleta como exceção consciente. Regex simples em vez de seletor
+  CSS/JS: sem dependência nova e previsível; site dinâmico continua
+  manual.
+- **POP embutido é a minuta, marcada como minuta**: embutir não
+  aprova. Checklist concluído registra execução (e no prontuário),
+  mas a vigência continua dependendo da assinatura do RT.
+- **BI operacional, sem inventar vencimento**: "a receber" é total
+  aberto de aprovados (não há parcelas/vencimento cadastrados) e
+  ocupação é aproximação declarada — número honesto vale mais que
+  precisão falsa.
+- **IA só rascunha**: a barreira é a aprovação humana com edição e
+  confirmação; fallback local existe para o fluxo não depender de
+  contratar provedor, mas é template — não finge resumir.
+- Preços/POPs/BI/IA em tabelas novas sem coluna em tabela existente:
+  atualização é só `create_all`, reversível ignorando as telas.
+
+### Limitações
+
+- Extrator de preço simples (regex/primeiro "R$"): JavaScript, login,
+  captcha, preço por quantidade/apresentação e frete do site não são
+  tratados; marca/apresentação equivalentes são conferência humana.
+- Sem agendamento interno de coleta (cron externo chama
+  `precos-coletar`), sem alerta push de oportunidade (painel/BI).
+- POPs: modelos Word só listados (não editáveis no sistema), busca é
+  substring sem ranking, renderização Markdown é mínima (tabelas
+  simples, sem imagem/âncora fina).
+- BI sem contas a pagar, DRE, metas ou série histórica exportável
+  além dos CSVs existentes; recall do dentista é aproximação pelos
+  pacientes que ele atendeu.
+- IA: qualidade depende do provedor/modelo; prompt restritivo não
+  garante ausência de invenção — revisão humana é obrigatória por
+  desenho. Conteúdo enviado ao provedor sai da clínica (LGPD).
+
+### Pendências de Guilherme
+
+1. **Fontes de preço reais**: cadastrar produtos com marca/
+   apresentação e preço da última compra (lotes), representantes e
+   sites usados; decidir, fonte a fonte, se os termos permitem
+   coleta automática antes de ativar qualquer uma — e agendar o
+   `precos-coletar` no cron do servidor se ativar. Limiar de
+   oportunidade (10%) e validade da observação (90 dias) são
+   ajustáveis no `.env`.
+2. **Chave de IA (opcional)**: escolher provedor OpenAI-compatível,
+   avaliar contrato/LGPD para dado de paciente, preencher
+   `AI_PROVIDER/API_URL/API_KEY/MODEL` só no `.env` do servidor e
+   testar com caso fictício antes de uso real. Sem isso, segue o
+   template local.
+3. **Validação RT dos POPs** (pendência que atravessa o roadmap):
+   responsável técnico revisa as 13 áreas, fecha as `[DECISÃO RT]`,
+   assina a versão 1.0 e define vigência/treinamento; depois rodar
+   `scripts/importar_pops.py` com a fonte revisada e atualizar a
+   imagem. Até lá, tudo segue marcado como minuta.
+4. Pendências herdadas dos blocos anteriores que este bloco não
+   fecha: Meta/Cloud API e QR do WhatsApp, backup do volume de
+   anexos no script automatizado, credenciais de provedores
+   Pix/NFS-e/assinatura/convênio e decisões clínicas/fiscais
+   registradas nos Blocos 1–5.
+
+## Fechamento do roadmap (Blocos 1–6)
+
+O roadmap aprovado em 2026-12-20 foi executado na íntegra, na ordem
+recomendada pela pesquisa de estado da arte, com self-test a cada
+bloco e este registro de achados:
+
+| Bloco | Entrega | Testes |
+|---|---|---|
+| 1 Segurança/base | backup externo testado, 2FA TOTP, auditoria com tela, exportação completa | 25 → 34 |
+| 2 Dinheiro/documento | Pix, conciliação OFX/CSV, NFS-e, assinatura/aceite | 34 → 48 |
+| 3 Convênio sem glosa evitável | operadoras/tabelas, elegibilidade, autorização, guias TISS, glosas/recursos | 48 → 61 |
+| 4 CRM | funil de orçamentos, recall consentido, lista de espera | 61 → 79 |
+| 5 Clínico | odontograma visual FDI, anexos do prontuário | 79 → 92 |
+| 6 Preços/POPs/BI/IA | pesquisa de preços no estoque QR, POPs/checklists embutidos, BI/alertas, IA assistiva com revisão humana | 92 → 108 |
+
+Princípios mantidos nos 6 blocos: núcleo próprio onde a Loddi ganha
+do SaaS genérico e integração comprada/configurável no commodity
+regulado (tudo que depende de contratação/credencial ficou
+implementado e pronto para ativar por `.env`, desligado sem chave);
+migrações leves idempotentes sem Alembic; pt-BR; auditoria e
+exportação acompanhando cada entidade nova; nenhum segredo no repo;
+`site/` e `whatsapp_gateway/` intocados pelos blocos do roadmap.
+
+O que **não** está fechado é o que depende de decisão/contratação/
+validação fora do código — consolidado nas pendências de cada bloco,
+com destaque para: configuração Meta/Cloud API do WhatsApp,
+credenciais dos provedores (Pix/NFS-e/assinatura/convênio/IA),
+backup automatizado do volume de anexos, fontes de preço reais e a
+validação/assinatura dos POPs pelo responsável técnico. Com essas
+ativações, o sistema cobre o escopo do roadmap; evoluções futuras
+(Instagram/captação, prescrição/atestado, contas a pagar/parcelas,
+app do paciente) são escopo novo, não dívida deste roadmap.

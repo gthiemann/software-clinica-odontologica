@@ -81,6 +81,18 @@
 </section>
 
 <section class="cartao">
+  <h2>IA assistiva (rascunho com revisão humana)</h2>
+  <p class="mutado">⚠️ Gera só rascunho para revisar/aprovar — nada é
+  enviado ao paciente nem aplicado sem aprovação humana.</p>
+  <form method="post" class="inline" action="{{ url_for('ai_whatsapp_summary', cid=conv.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit">Resumir conversa (rascunho)</button></form>
+  <form method="post" class="inline" action="{{ url_for('ai_whatsapp_triage', cid=conv.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit">Sugerir triagem (rascunho)</button></form>
+</section>
+
+<section class="cartao">
   <h2>Oportunidades de orçamento</h2>
   {% for o in conv.opportunities %}
   <form class="inline" method="post" action="{{ url_for('whatsapp_opportunity_status', oid=o.id) }}" style="display:flex;gap:.5rem;align-items:center;margin:.3rem 0">

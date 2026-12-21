@@ -100,6 +100,18 @@ services:
       # arquivos. Ver README, seção "Clínico (Bloco 5)".
       ATTACHMENTS_DIR: ${ATTACHMENTS_DIR:-/app/dados/anexos}
       ATTACHMENT_MAX_MB: ${ATTACHMENT_MAX_MB:-20}
+      # Bloco 6 — preços/POPs/BI/IA (coleta e IA desligadas sem env;
+      # biblioteca de POPs já vai na imagem em /app/pops)
+      PRICE_OPPORTUNITY_THRESHOLD_PERCENT: ${PRICE_OPPORTUNITY_THRESHOLD_PERCENT:-10}
+      PRICE_OBSERVATION_MAX_AGE_DAYS: ${PRICE_OBSERVATION_MAX_AGE_DAYS:-90}
+      PRICE_COLLECT_TIMEOUT: ${PRICE_COLLECT_TIMEOUT:-10}
+      POPS_DIR: ${POPS_DIR:-}
+      BI_EXPIRY_DAYS: ${BI_EXPIRY_DAYS:-30}
+      AI_PROVIDER: ${AI_PROVIDER:-}
+      AI_API_URL: ${AI_API_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      AI_TIMEOUT: ${AI_TIMEOUT:-30}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_NAME: ${ADMIN_NAME:-Administrador}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}

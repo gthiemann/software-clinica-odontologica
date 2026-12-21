@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>IA assistiva — rascunhos com revisão humana</h1>
+<div class="alerta erro">⚠️ A IA só gera <strong>rascunho</strong>. Nada é
+enviado ao paciente, diagnosticado ou gravado no prontuário/triagem sem
+um humano revisar, editar se quiser e aprovar. Confira sempre o texto.</div>
+{% if ai_configured %}
+<p>Provedor configurado: <strong>{{ ai_provider or 'openai-compatível' }}</strong>
+· modelo <code>{{ ai_model }}</code>. O conteúdo digitado/conversa é
+enviado ao provedor para gerar o rascunho — não inclua dado desnecessário.</p>
+{% else %}
+<p><strong>IA desligada</strong> (sem <code>AI_API_URL</code>/<code>AI_API_KEY</code>/<code>AI_MODEL</code>
+no servidor): os rascunhos abaixo usam um <strong>modelo local simples</strong>
+(template que estrutura o que você digitou, sem inventar conteúdo).
+Para ativar, configure as variáveis no <code>.env</code> (ver README).</p>
+{% endif %}
+
+{% if user.role in ['admin','dentista'] %}
+<section class="cartao">
+<h2>Rascunho de evolução a partir das suas notas</h2>
+<form method="post" action="{{ url_for('ai_evolution_draft') }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Paciente <select name="patient_id" required>
+    <option value="">— selecione —</option>
+    {% for p in patients %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}
+  </select></label>
+  <label>Notas digitadas (o que foi feito, materiais, orientações…)
+  <textarea name="notes" required placeholder="Ex.: restauração resina 36 oclusal, isolamento absoluto, orientação de higiene, retorno 6 meses"></textarea></label>
+  <button class="primario" type="submit">Gerar rascunho para revisão</button>
+</form>
+<p class="mutado">Resumo de conversa e triagem sugerida ficam na tela da
+conversa em <a href="{{ url_for('whatsapp_inbox') }}">WhatsApp</a>.</p>
+</section>
+{% endif %}
+
+<section class="cartao">
+<h2>Rascunhos {{ '(todos)' if user.role == 'admin' else '(seus)' }}</h2>
+{% if drafts %}<table><tr><th>#</th><th>Tipo</th><th>Paciente/conversa</th>
+<th>Status</th><th>Origem</th><th>Criado</th><th></th></tr>
+{% for d in drafts %}<tr><td>{{ d.id }}</td><td>{{ d.kind_label }}</td>
+<td>{{ d.patient.name if d.patient else (d.conversation.display_name if d.conversation else '—') }}</td>
+<td><span class="status">{{ d.status }}</span></td>
+<td>{% if d.used_fallback %}modelo local{% else %}{{ d.provider }} · {{ d.model }}{% endif %}</td>
+<td>{{ d.created_at|localtime }}</td>
+<td><a href="{{ url_for('ai_draft_detail', did=d.id) }}">revisar</a></td></tr>{% endfor %}</table>
+{% else %}<p>Nenhum rascunho ainda.</p>{% endif %}
+</section>
+{% endblock %}

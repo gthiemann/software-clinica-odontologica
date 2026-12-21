@@ -1,0 +1,176 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Pesquisa de preços do estoque</h1>
+<p class="mutado">Histórico de preços por produto ligado ao estoque QR.
+Oportunidade = melhor preço observado (últimos {{ max_age }} dias, sem
+validade vencida) pelo menos <strong>{{ threshold }}%</strong> abaixo do
+preço da última compra (lote). Coleta automática de site nasce
+<strong>desligada</strong>: só coleta fonte ativa com termos confirmados.
+<a href="{{ url_for('stock') }}">← voltar ao estoque</a></p>
+
+<section class="cartao">
+  <h2>🎯 Oportunidades de compra ({{ opportunities|length }})</h2>
+  {% if opportunities %}
+  <table><tr><th>Produto</th><th>Última compra</th><th>Média compras</th>
+  <th>Melhor preço</th><th>Queda</th><th>Economia/un.</th><th>Estoque</th><th></th></tr>
+  {% for o in opportunities %}
+  <tr><td><strong>{{ o.product.name }}</strong></td>
+  <td>{{ fmt_money(o.reference_cents) }}{% if o.last_lot %} <span class="mutado">({{ o.last_lot.supplier or 'lote' }} {{ o.last_lot.received_at.strftime('%d/%m/%Y') }})</span>{% endif %}</td>
+  <td>{{ fmt_money(o.average_cents) }}</td>
+  <td><strong>{{ fmt_money(o.best.total_cents) }}</strong>
+    <span class="mutado">{{ o.best.supplier_name or o.best.kind_label }} · {{ o.best.observed_at.strftime('%d/%m/%Y') }}</span>
+    {% if o.best.url %} <a href="{{ o.best.url }}" target="_blank" rel="noopener">ver fonte</a>{% endif %}</td>
+  <td><strong>-{{ o.drop_last_percent }}%</strong> <span class="mutado">vs última; -{{ o.drop_avg_percent }}% vs média</span></td>
+  <td>{{ fmt_money(o.saving_cents) }}</td>
+  <td>{{ o.product.balance }}/{{ o.product.min_stock }}{% if o.low_stock %} <span class="status faltou">⚠️ abaixo do mínimo</span>{% endif %}</td>
+  <td>
+    <form method="post" class="inline" action="{{ url_for('price_observation_status', oid=o.best.id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="status" value="aproveitada"><button type="submit">Aproveitei</button></form>
+    <form method="post" class="inline" action="{{ url_for('price_observation_status', oid=o.best.id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="status" value="ignorada"><button type="submit">Ignorar</button></form>
+  </td></tr>
+  {% endfor %}</table>
+  {% else %}<p>Nenhuma oportunidade acima do limiar agora. Registre cotações
+  abaixo ou importe um CSV para alimentar o histórico.</p>{% endif %}
+</section>
+
+<section class="cartao">
+  <h2>Produtos: última compra, média e melhor preço conhecido</h2>
+  <table><tr><th>Produto</th><th>Saldo/mínimo</th><th>Última compra</th>
+  <th>Média</th><th>Melhor preço conhecido</th></tr>
+  {% for row in product_rows %}
+  <tr><td>{{ row.product.name }}</td>
+  <td>{{ row.product.balance }}/{{ row.product.min_stock }}
+    {% if row.low_stock %}<span class="status faltou">⚠️ mínimo</span>{% endif %}</td>
+  <td>{% if row.last_lot %}{{ fmt_money(row.last_lot.unit_cost_cents) }}
+    <span class="mutado">{{ row.last_lot.supplier }} · {{ row.last_lot.received_at.strftime('%d/%m/%Y') }} · <code>{{ row.last_lot.code }}</code></span>
+    {% else %}—{% endif %}</td>
+  <td>{{ fmt_money(row.average_cents) if row.average_cents else '—' }}</td>
+  <td>{% if row.best %}<strong>{{ fmt_money(row.best.total_cents) }}</strong>
+    <span class="mutado">{{ row.best.supplier_name or row.best.kind_label }} · {{ row.best.observed_at.strftime('%d/%m/%Y') }}</span>
+    {% else %}—{% endif %}</td></tr>
+  {% endfor %}</table>
+</section>
+
+<div class="linha">
+<section class="cartao">
+  <h2>Registrar preço / cotação de representante</h2>
+  <form method="post" action="{{ url_for('price_observation_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Produto <select name="product_id" required>
+      <option value="">— selecione —</option>
+      {% for p in products %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}
+    </select></label>
+    <div class="linha">
+      <label>Tipo <select name="kind">
+        <option value="manual">Manual (site/loja)</option>
+        <option value="representante">Cotação de representante</option>
+      </select></label>
+      <label>Fornecedor/representante <input name="supplier_name"></label>
+    </div>
+    <div class="linha">
+      <label>Preço unitário (R$) <input name="price" required placeholder="12,50" inputmode="decimal"></label>
+      <label>Frete (R$, opcional) <input name="freight" placeholder="0,00" inputmode="decimal"></label>
+    </div>
+    <div class="linha">
+      <label>Data da observação <input name="observed_at" type="date" value="{{ today.isoformat() }}"></label>
+      <label>Válido até <input name="valid_until" type="date"></label>
+    </div>
+    <label>URL da oferta <input name="url" placeholder="https://…"></label>
+    <label>Observações <input name="notes" placeholder="marca, apresentação, condição…"></label>
+    <button class="primario" type="submit">Registrar preço</button>
+  </form>
+</section>
+
+<section class="cartao">
+  <h2>Importar preços (CSV)</h2>
+  <p class="mutado">Colunas separadas por <code>;</code>:
+  <code>produto;preco;fornecedor;data;url;frete;validade</code>
+  (cabeçalho opcional; produto pelo nome exato ou id; datas AAAA-MM-DD).</p>
+  <form method="post" enctype="multipart/form-data" action="{{ url_for('price_import_csv') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Arquivo CSV <input type="file" name="arquivo" accept=".csv,text/csv"></label>
+    <label>…ou cole o conteúdo <textarea name="csv_text" placeholder="Resina composta A2;89,90;Dental Exemplo;2026-12-21;;0,00;"></textarea></label>
+    <button class="primario" type="submit">Importar</button>
+  </form>
+</section>
+</div>
+
+<section class="cartao">
+  <h2>Fontes cadastradas (coleta automática desligada por padrão)</h2>
+  <p class="mutado">Só ative a coleta de uma fonte se os termos dela
+  permitirem consulta automática. A coleta busca a URL com timeout,
+  extrai o preço pela regex (grupo 1) ou pelo primeiro “R$ …” da página
+  e grava como observação. Rode em lote pelo cron:
+  <code>python app.py precos-coletar</code>.</p>
+  {% if sources %}
+  <table><tr><th>Fonte</th><th>Produto</th><th>Tipo</th><th>URL</th>
+  <th>Coleta</th><th>Última coleta/erro</th><th></th></tr>
+  {% for s in sources %}
+  <tr><td><strong>{{ s.name }}</strong></td><td>{{ s.product.name }}</td>
+  <td>{{ s.kind_label }}</td>
+  <td>{% if s.url %}<a href="{{ s.url }}" target="_blank" rel="noopener">abrir</a>{% endif %}
+    {% if s.price_regex %}<br><code>{{ s.price_regex }}</code>{% endif %}</td>
+  <td>{% if s.collect_enabled %}<span class="status confirmado">ativa</span>
+    {% elif s.active %}<span class="status faltou">ativa sem termos</span>
+    {% else %}<span class="status">desligada</span>{% endif %}</td>
+  <td><span class="mutado">{% if s.last_checked_at %}{{ s.last_checked_at|localtime }}{% endif %}
+    {% if s.last_error %}<br>⚠️ {{ s.last_error }}{% endif %}</span></td>
+  <td>
+    {% if s.collect_enabled %}
+    <form method="post" class="inline" action="{{ url_for('price_source_collect', sid=s.id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Coletar agora</button></form>
+    <form method="post" class="inline" action="{{ url_for('price_source_activation', sid=s.id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="active" value="0"><button type="submit">Desativar</button></form>
+    {% else %}
+    <form method="post" action="{{ url_for('price_source_activation', sid=s.id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="active" value="1">
+      <label><input type="checkbox" name="terms_confirmed" value="1">
+      termos da fonte permitem coleta</label>
+      <button type="submit">Ativar coleta</button></form>
+    {% endif %}
+  </td></tr>
+  {% endfor %}</table>
+  {% else %}<p>Nenhuma fonte cadastrada.</p>{% endif %}
+  <h3>Nova fonte</h3>
+  <form method="post" action="{{ url_for('price_source_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Produto <select name="product_id" required>
+        <option value="">— selecione —</option>
+        {% for p in products %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}
+      </select></label>
+      <label>Nome da fonte <input name="name" required placeholder="Dental Exemplo"></label>
+      <label>Tipo <select name="kind">{% for k, v in source_kinds.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select></label>
+    </div>
+    <label>URL do produto <input name="url" placeholder="https://…"></label>
+    <label>Regex do preço (opcional, grupo 1 = preço) <input name="price_regex" placeholder="R\$ ([0-9.,]+)"></label>
+    <button class="primario" type="submit">Cadastrar fonte (desligada)</button>
+  </form>
+</section>
+
+<section class="cartao">
+  <h2>Histórico de observações</h2>
+  {% if observations %}
+  <table><tr><th>Data</th><th>Produto</th><th>Preço total</th><th>Origem</th>
+  <th>Fornecedor</th><th>Validade</th><th>Status</th><th></th></tr>
+  {% for o in observations %}
+  <tr><td>{{ o.observed_at.strftime('%d/%m/%Y') }}</td><td>{{ o.product.name }}</td>
+  <td><strong>{{ fmt_money(o.total_cents) }}</strong>
+    {% if o.freight_cents %}<span class="mutado">({{ fmt_money(o.price_cents) }} + frete {{ fmt_money(o.freight_cents) }})</span>{% endif %}</td>
+  <td>{{ o.kind_label }}{% if o.url %} · <a href="{{ o.url }}" target="_blank" rel="noopener">fonte</a>{% endif %}</td>
+  <td>{{ o.supplier_name }}</td>
+  <td>{{ o.valid_until.strftime('%d/%m/%Y') if o.valid_until else '' }}</td>
+  <td><span class="status">{{ o.status }}</span></td>
+  <td><form method="post" class="inline" action="{{ url_for('price_observation_status', oid=o.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <select name="status">{% for s in obs_status %}<option value="{{ s }}" {% if o.status == s %}selected{% endif %}>{{ s }}</option>{% endfor %}</select>
+    <button type="submit">OK</button></form></td></tr>
+  {% endfor %}</table>
+  {% else %}<p>Sem observações ainda.</p>{% endif %}
+</section>
+{% endblock %}

@@ -1291,6 +1291,502 @@ class InsuranceAppeal(Base):
     glosa = relationship("InsuranceGlosa", back_populates="appeals")
 
 
+# ---------------- Bloco 6: preços, POPs, BI e IA assistiva ----------------
+# 1) Pesquisa de preços ligada ao estoque QR.
+PRICE_SOURCE_KINDS = {"site": "Site de dental", "representante": "Representante",
+                      "outro": "Outro"}
+PRICE_OBS_KINDS = {"manual": "Manual", "representante": "Cotação de representante",
+                   "csv": "Importação CSV", "url": "Coleta de URL cadastrada"}
+PRICE_OBS_STATUS = ["nova", "aproveitada", "ignorada"]
+
+
+class PriceSource(Base):
+    """Fonte de preço cadastrada (site/representante) por produto.
+
+    A coleta automática vem DESLIGADA: só coleta se `active` E
+    `terms_confirmed` (a clínica confirmou que os termos da fonte
+    permitem a consulta). Sem isso, a fonte é só cadastro/referência
+    e o preço entra manual/CSV/cotação.
+    """
+    __tablename__ = "price_sources"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"),
+                                            index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    kind: Mapped[str] = mapped_column(String(20), default="site")
+    url: Mapped[str] = mapped_column(String(1000), default="")
+    # Regex simples com 1 grupo de captura do preço (ex.: R$ ([0-9.,]+)).
+    # Vazio = procura o primeiro "R$ x" da página.
+    price_regex: Mapped[str] = mapped_column(String(500), default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=False)
+    terms_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    last_checked_at: Mapped[datetime] = mapped_column(DateTime,
+                                                      nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now,
+                                                 onupdate=_now)
+    product = relationship("Product")
+
+    @property
+    def kind_label(self):
+        return PRICE_SOURCE_KINDS.get(self.kind, self.kind)
+
+    @property
+    def collect_enabled(self):
+        return bool(self.active and self.terms_confirmed and self.url)
+
+
+class PriceObservation(Base):
+    """Um preço observado p/ um produto (manual, representante, CSV
+    ou coleta de URL ativa). Oportunidade é derivada: preço total
+    (preço+frete) abaixo da última compra/média pelo limiar env."""
+    __tablename__ = "price_observations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"),
+                                            index=True)
+    source_id: Mapped[int] = mapped_column(ForeignKey("price_sources.id"),
+                                           nullable=True)
+    supplier_name: Mapped[str] = mapped_column(String(160), default="")
+    kind: Mapped[str] = mapped_column(String(20), default="manual")
+    price_cents: Mapped[int] = mapped_column(Integer, default=0)
+    freight_cents: Mapped[int] = mapped_column(Integer, default=0)
+    url: Mapped[str] = mapped_column(String(1000), default="")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    observed_at: Mapped[date] = mapped_column(Date, default=date.today,
+                                              index=True)
+    valid_until: Mapped[date] = mapped_column(Date, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="nova",
+                                        index=True)
+    status_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                           nullable=True)
+    status_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    product = relationship("Product")
+    source = relationship("PriceSource")
+
+    @property
+    def total_cents(self):
+        return (self.price_cents or 0) + (self.freight_cents or 0)
+
+    @property
+    def kind_label(self):
+        return PRICE_OBS_KINDS.get(self.kind, self.kind)
+
+    def is_fresh(self, max_age_days, today=None):
+        today = today or date.today()
+        if self.valid_until and self.valid_until < today:
+            return False
+        return bool(self.observed_at
+                    and self.observed_at >= today - timedelta(
+                        days=max_age_days))
+
+
+def fetch_price_url(url, timeout=10):
+    """GET simples de página pública de preço (texto). Testes fazem
+    monkeypatch desta função — nenhum teste chama rede de verdade.
+    Recusa esquema não-http(s) e host local/privado (SSRF básico)."""
+    from urllib.parse import urlparse
+    parsed = urlparse(url or "")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError("URL da fonte precisa ser http(s) pública")
+    if host in ("localhost",) or host.endswith((".local", ".internal")):
+        raise ValueError("URL da fonte não pode ser endereço local")
+    try:
+        import ipaddress
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local:
+            raise ValueError("URL da fonte não pode ser IP privado/local")
+    except ValueError as exc:
+        if "privado" in str(exc) or "local" in str(exc):
+            raise
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "LoddiPrecos/1.0 (consulta manual da clinica)",
+        "Accept": "text/html,application/xhtml+xml"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(2 * 1024 * 1024)
+            charset = resp.headers.get_content_charset() or "utf-8"
+            return raw.decode(charset, "replace")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"falha ao coletar fonte: {exc}") from exc
+
+
+def extract_price_cents(html_text, pattern=""):
+    """Extrai o preço (centavos) do HTML: regex cadastrada (grupo 1)
+    ou primeiro 'R$ 1.234,56'. Retorna None se não achar."""
+    text_value = re.sub(r"<[^>]+>", " ", html_text or "")
+    candidates = []
+    if pattern:
+        try:
+            match = re.search(pattern, html_text or "", re.IGNORECASE)
+        except re.error:
+            match = None
+        if match:
+            candidates.append(match.group(1) if match.groups()
+                              else match.group(0))
+    candidates += re.findall(r"R\$\s*([0-9]{1,3}(?:\.[0-9]{3})*,[0-9]{2}"
+                             r"|[0-9]+,[0-9]{2}|[0-9]+\.[0-9]{2})",
+                             text_value)
+    for candidate in candidates:
+        try:
+            cents = parse_money(str(candidate))
+        except (ValueError, TypeError):
+            continue
+        if cents > 0:
+            return cents
+    return None
+
+
+# 2) POPs/checklists embutidos (biblioteca em pops/, ver
+# scripts/importar_pops.py). Status: minuta aguardando RT.
+POP_AREAS = [
+    ("implantodontia", "Implantodontia"),
+    ("dentistica", "Dentística / clínica geral"),
+    ("endodontia", "Endodontia"),
+    ("periodontia", "Periodontia"),
+    ("protese", "Prótese"),
+    ("ortodontia", "Ortodontia"),
+    ("odontopediatria", "Odontopediatria"),
+    ("cirurgia-oral", "Cirurgia oral menor"),
+    ("estomatologia", "Estomatologia / câncer bucal"),
+    ("dtm", "DTM / dor orofacial"),
+    ("radiologia", "Radiologia"),
+    ("biosseguranca", "Biossegurança / esterilização / resíduos"),
+    ("urgencias", "Urgências / emergências"),
+]
+POP_STATUS_LABEL = ("⚠️ Minuta aguardando validação e assinatura do "
+                    "responsável técnico (RT) — não é protocolo aprovado")
+
+
+def pops_dir():
+    configured = os.environ.get("POPS_DIR", "").strip()
+    if configured:
+        return configured
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "pops")
+
+
+def parse_pop_markdown(text_value):
+    """Índice de um POP em Markdown: título, seções (##), checklists
+    executáveis (subseções da seção Checklists, itens - [ ]/- ☐) e
+    modelos/formulários (subseções da seção Modelos)."""
+    title = ""
+    sections = []
+    checklists = []
+    models = []
+    current_section = ""
+    current_checklist = None
+    in_models = False
+    for line in (text_value or "").splitlines():
+        if line.startswith("# ") and not title:
+            title = line[2:].strip()
+        elif line.startswith("## "):
+            current_section = line[3:].strip()
+            sections.append(current_section)
+            current_checklist = None
+            in_models = bool(re.search(r"modelos|formul[aá]rios",
+                                       current_section, re.I))
+            if re.search(r"\bMOD-[A-Z]+-\d+", current_section):
+                models.append(current_section)
+        elif line.startswith("### "):
+            heading = line[4:].strip()
+            if re.search(r"checklist", current_section, re.I):
+                current_checklist = {"title": heading, "itens": []}
+                checklists.append(current_checklist)
+            elif in_models:
+                models.append(heading)
+                current_checklist = None
+            else:
+                current_checklist = None
+        elif current_checklist is not None:
+            match = re.match(r"\s*[-*]\s*(?:\[\s*\]|☐|□)\s*(.+)", line)
+            if match:
+                current_checklist["itens"].append(match.group(1).strip())
+    checklists = [c for c in checklists if c["itens"]]
+    return {"title": title, "sections": sections,
+            "checklists": checklists, "models": models}
+
+
+_pop_library_cache = {}
+
+
+def load_pop_library(base_dir=None):
+    """Biblioteca indexada das 13 áreas (cache por mtime do índice)."""
+    base = base_dir or pops_dir()
+    index_path = os.path.join(base, "indice.json")
+    try:
+        stamp = os.path.getmtime(index_path)
+    except OSError:
+        stamp = None
+    cached = _pop_library_cache.get(base)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    index = {}
+    if stamp is not None:
+        try:
+            with open(index_path, encoding="utf-8") as fh:
+                index = json.load(fh).get("areas", {})
+        except (OSError, ValueError):
+            index = {}
+    areas = []
+    for slug, label in POP_AREAS:
+        path = os.path.join(base, f"{slug}.md")
+        text_value = ""
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                text_value = fh.read()
+        parsed = parse_pop_markdown(text_value)
+        meta = index.get(slug, {})
+        areas.append({
+            "slug": slug, "label": label,
+            "title": parsed["title"] or label,
+            "available": bool(text_value), "text": text_value,
+            "sections": parsed["sections"],
+            "checklists": parsed["checklists"],
+            "models": parsed["models"],
+            "models_word": meta.get("modelos_word", []),
+            "documents_word": meta.get("documentos_word", []),
+            "checklists_word": meta.get("checklists_word", []),
+            "decisions_rt": text_value.count("[DECISÃO RT"),
+        })
+    _pop_library_cache[base] = (stamp, areas)
+    return areas
+
+
+def md_to_html(text_value):
+    """Markdown -> HTML mínimo e seguro (escapa tudo antes; sem HTML
+    do documento passa). Cobre títulos, listas, tabelas, código,
+    negrito/itálico e citações — suficiente p/ ler o POP no sistema."""
+    import html as html_lib
+
+    def inline(value):
+        value = html_lib.escape(value)
+        value = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", value)
+        value = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<em>\1</em>",
+                       value)
+        value = re.sub(r"`([^`]+)`", r"<code>\1</code>", value)
+        return value
+
+    out, in_list, in_code, in_table = [], False, False, False
+
+    def close_blocks():
+        nonlocal in_list, in_table
+        if in_list:
+            out.append("</ul>")
+            in_list = False
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
+
+    for raw in (text_value or "").splitlines():
+        line = raw.rstrip()
+        if line.strip().startswith("```"):
+            if in_code:
+                out.append("</code></pre>")
+                in_code = False
+            else:
+                close_blocks()
+                out.append("<pre><code>")
+                in_code = True
+            continue
+        if in_code:
+            out.append(html_lib.escape(line))
+            continue
+        heading = re.match(r"(#{1,4})\s+(.+)", line)
+        if heading:
+            close_blocks()
+            level = min(6, len(heading.group(1)) + 1)
+            anchor = re.sub(r"[^a-z0-9]+", "-",
+                            _strip_accents(heading.group(2)).lower()
+                            ).strip("-")
+            out.append(f'<h{level} id="{anchor}">'
+                       f'{inline(heading.group(2))}</h{level}>')
+            continue
+        if re.match(r"\s*\|.*\|\s*$", line):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if all(re.fullmatch(r":?-{2,}:?", c or "-") for c in cells):
+                continue
+            if not in_table:
+                if in_list:
+                    out.append("</ul>")
+                    in_list = False
+                out.append("<table><tbody>")
+                in_table = True
+            out.append("<tr>" + "".join(
+                f"<td>{inline(c)}</td>" for c in cells) + "</tr>")
+            continue
+        if in_table:
+            out.append("</tbody></table>")
+            in_table = False
+        item = re.match(r"\s*(?:[-*]|\d+[.)])\s+(.+)", line)
+        if item:
+            if not in_list:
+                out.append("<ul>")
+                in_list = True
+            out.append(f"<li>{inline(item.group(1))}</li>")
+            continue
+        if in_list:
+            out.append("</ul>")
+            in_list = False
+        if not line.strip():
+            continue
+        if re.fullmatch(r"\s*-{3,}\s*", line):
+            out.append("<hr>")
+        elif line.lstrip().startswith(">"):
+            out.append(f"<blockquote>{inline(line.lstrip()[1:].strip())}"
+                       "</blockquote>")
+        else:
+            out.append(f"<p>{inline(line.strip())}</p>")
+    if in_code:
+        out.append("</code></pre>")
+    close_blocks()
+    return "\n".join(out)
+
+
+class PopChecklistRun(Base):
+    """Execução de um checklist de POP, vinculada (ou não) a
+    paciente/atendimento. Concluir com paciente registra evolução no
+    prontuário + auditoria."""
+    __tablename__ = "pop_checklist_runs"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    area: Mapped[str] = mapped_column(String(40), index=True)
+    title: Mapped[str] = mapped_column(String(255))
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"),
+                                            nullable=True, index=True)
+    appointment_id: Mapped[int] = mapped_column(
+        ForeignKey("appointments.id"), nullable=True)
+    responsible_id: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                                nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="aberta",
+                                        index=True)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    evolution_id: Mapped[int] = mapped_column(ForeignKey("evolutions.id"),
+                                              nullable=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    completed_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                              nullable=True)
+    completed_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    patient = relationship("Patient")
+    appointment = relationship("Appointment")
+    responsible = relationship("User", foreign_keys=[responsible_id])
+    creator = relationship("User", foreign_keys=[created_by])
+    completer = relationship("User", foreign_keys=[completed_by])
+    items = relationship("PopChecklistItem", back_populates="run",
+                         cascade="all, delete-orphan", lazy="selectin",
+                         order_by="PopChecklistItem.position")
+
+    @property
+    def area_label(self):
+        return dict(POP_AREAS).get(self.area, self.area)
+
+    @property
+    def done_count(self):
+        return sum(1 for i in self.items if i.done)
+
+
+class PopChecklistItem(Base):
+    __tablename__ = "pop_checklist_items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("pop_checklist_runs.id"),
+                                        index=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    text: Mapped[str] = mapped_column(Text)
+    done: Mapped[bool] = mapped_column(Boolean, default=False)
+    done_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                         nullable=True)
+    done_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    notes: Mapped[str] = mapped_column(String(500), default="")
+    run = relationship("PopChecklistRun", back_populates="items")
+    doer = relationship("User", foreign_keys=[done_by])
+
+
+# 4) IA assistiva com revisão humana obrigatória.
+AI_DRAFT_KINDS = {"evolucao": "Rascunho de evolução",
+                  "resumo_whatsapp": "Resumo de conversa WhatsApp",
+                  "triagem": "Triagem sugerida de demanda"}
+AI_DRAFT_STATUS = ["rascunho", "aprovado", "rejeitado"]
+
+
+class AiDraft(Base):
+    """Rascunho gerado por IA (ou template local) aguardando revisão.
+
+    Nunca é enviado/aplicado sozinho: só vira evolução/triagem após
+    um humano editar (se quiser), marcar a revisão e aprovar. A chave
+    do provedor NUNCA é gravada aqui (só provedor/modelo)."""
+    __tablename__ = "ai_drafts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(30), index=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"),
+                                            nullable=True, index=True)
+    conversation_id: Mapped[int] = mapped_column(
+        ForeignKey("wa_conversations.id"), nullable=True, index=True)
+    input_text: Mapped[str] = mapped_column(Text, default="")
+    draft_text: Mapped[str] = mapped_column(Text, default="")
+    edited_text: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(20), default="rascunho",
+                                        index=True)
+    provider: Mapped[str] = mapped_column(String(60), default="")
+    model: Mapped[str] = mapped_column(String(120), default="")
+    used_fallback: Mapped[bool] = mapped_column(Boolean, default=False)
+    applied_entity: Mapped[str] = mapped_column(String(40), default="")
+    applied_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    reviewed_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                             nullable=True)
+    reviewed_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    patient = relationship("Patient")
+    conversation = relationship("WaConversation")
+    creator = relationship("User", foreign_keys=[created_by])
+    reviewer = relationship("User", foreign_keys=[reviewed_by])
+
+    @property
+    def kind_label(self):
+        return AI_DRAFT_KINDS.get(self.kind, self.kind)
+
+    @property
+    def final_text(self):
+        return (self.edited_text or self.draft_text or "").strip()
+
+
+def ai_fallback_draft(kind, input_text, context=None):
+    """Template local simples quando a IA está desligada/sem chave:
+    estrutura o que o humano digitou, sem inventar conteúdo clínico."""
+    context = context or {}
+    text_value = (input_text or "").strip()
+    if kind == "evolucao":
+        lines = ["[Rascunho por modelo local — IA desligada; revisar e "
+                 "completar antes de aprovar]",
+                 f"Paciente: {context.get('patient_name', '')}",
+                 "Procedimento/observações (notas do profissional):",
+                 text_value or "(sem notas digitadas)",
+                 "Orientações ao paciente: (completar)",
+                 "Retorno/próximos passos: (completar)"]
+        return "\n".join(lines)
+    if kind == "resumo_whatsapp":
+        return ("[Resumo por modelo local — IA desligada; revisar]\n"
+                "Últimas mensagens da conversa:\n"
+                + (text_value or "(sem mensagens)"))
+    if kind == "triagem":
+        category = context.get("category", "outro")
+        priority = context.get("priority", "normal")
+        return (f"Categoria: {category}\nPrioridade: {priority}\n"
+                f"Resumo: {text_value[:300]}\n"
+                "[Sugestão por regras locais — IA desligada; um humano "
+                "confirma categoria/prioridade antes de aprovar]")
+    return text_value
+
+
 def _tiss_money(cents):
     return f"{int(cents or 0) / 100:.2f}"
 
@@ -2106,6 +2602,20 @@ def create_app(db_url=None):
         # arquivo é ATTACHMENT_MAX_MB (padrão 20 MB).
         ATTACHMENTS_DIR=os.environ.get("ATTACHMENTS_DIR", "dados/anexos"),
         ATTACHMENT_MAX_MB=os.environ.get("ATTACHMENT_MAX_MB", "20"),
+        # Bloco 6 — preços/POPs/BI/IA assistiva (tudo opcional;
+        # coleta web e IA nascem desligadas, ver README).
+        PRICE_OPPORTUNITY_THRESHOLD_PERCENT=os.environ.get(
+            "PRICE_OPPORTUNITY_THRESHOLD_PERCENT", "10"),
+        PRICE_OBSERVATION_MAX_AGE_DAYS=os.environ.get(
+            "PRICE_OBSERVATION_MAX_AGE_DAYS", "90"),
+        PRICE_COLLECT_TIMEOUT=os.environ.get("PRICE_COLLECT_TIMEOUT", "10"),
+        POPS_DIR=os.environ.get("POPS_DIR", ""),
+        BI_EXPIRY_DAYS=os.environ.get("BI_EXPIRY_DAYS", "30"),
+        AI_PROVIDER=os.environ.get("AI_PROVIDER", ""),
+        AI_API_URL=os.environ.get("AI_API_URL", ""),
+        AI_API_KEY=os.environ.get("AI_API_KEY", ""),
+        AI_MODEL=os.environ.get("AI_MODEL", ""),
+        AI_TIMEOUT=os.environ.get("AI_TIMEOUT", "30"),
     )
     # O teto global de requisição precisa caber o anexo máximo (+
     # margem do multipart); sem isso o Flask recusava com 413 antes
@@ -2732,6 +3242,18 @@ def create_app(db_url=None):
             OdontogramEntry.id)).all()
         attachments = db.scalars(select(PatientAttachment).order_by(
             PatientAttachment.id)).all()
+        # Bloco 6: preços, checklists POP e rascunhos de IA (sem
+        # chave de provedor — ela nunca é gravada no banco).
+        price_sources = db.scalars(select(PriceSource).order_by(
+            PriceSource.id)).all()
+        price_observations = db.scalars(select(PriceObservation).order_by(
+            PriceObservation.id)).all()
+        pop_runs = db.scalars(select(PopChecklistRun).order_by(
+            PopChecklistRun.id)).all()
+        pop_items = db.scalars(select(PopChecklistItem).order_by(
+            PopChecklistItem.id)).all()
+        ai_drafts = db.scalars(select(AiDraft).order_by(
+            AiDraft.id)).all()
 
         datasets = [
             ("pacientes.csv",
@@ -3034,6 +3556,51 @@ def create_app(db_url=None):
                user_name.get(a.uploaded_by, ""), a.created_at,
                a.deleted_at, user_name.get(a.deleted_by, ""),
                a.delete_reason) for a in attachments]),
+            ("precos_fontes.csv",
+             ["id", "produto_id", "produto", "nome", "tipo", "url",
+              "regex_preco", "coleta_ativa", "termos_confirmados",
+              "ultima_coleta", "ultimo_erro", "criada_em"],
+             [(s.id, s.product_id, product_name.get(s.product_id, ""),
+               s.name, s.kind, s.url, s.price_regex, s.active,
+               s.terms_confirmed, s.last_checked_at, s.last_error,
+               s.created_at) for s in price_sources]),
+            ("precos_observacoes.csv",
+             ["id", "produto_id", "produto", "fonte_id", "fornecedor",
+              "tipo", "preco_centavos", "frete_centavos",
+              "total_centavos", "url", "observado_em", "valido_ate",
+              "status", "criada_em"],
+             [(o.id, o.product_id, product_name.get(o.product_id, ""),
+               o.source_id, o.supplier_name, o.kind, o.price_cents,
+               o.freight_cents, o.total_cents, o.url, o.observed_at,
+               o.valid_until, o.status, o.created_at)
+              for o in price_observations]),
+            ("pop_checklists.csv",
+             ["id", "area", "titulo", "paciente_id", "paciente",
+              "atendimento_id", "responsavel", "status", "itens_feitos",
+              "itens_total", "evolucao_id", "concluido_em", "criado_em"],
+             [(r.id, r.area, r.title, r.patient_id,
+               patient_name.get(r.patient_id, ""), r.appointment_id,
+               user_name.get(r.responsible_id, ""), r.status,
+               r.done_count, len(r.items), r.evolution_id,
+               r.completed_at, r.created_at) for r in pop_runs]),
+            ("pop_checklist_itens.csv",
+             ["id", "checklist_id", "posicao", "item", "feito",
+              "feito_por", "feito_em", "observacao"],
+             [(i.id, i.run_id, i.position, i.text, i.done,
+               user_name.get(i.done_by, ""), i.done_at, i.notes)
+              for i in pop_items]),
+            ("ia_rascunhos.csv",
+             ["id", "tipo", "paciente_id", "paciente", "conversa_id",
+              "status", "provedor", "modelo", "fallback_local",
+              "texto_final", "aplicado_em", "aplicado_id",
+              "criado_por", "revisado_por", "revisado_em", "criado_em"],
+             [(d.id, d.kind, d.patient_id,
+               patient_name.get(d.patient_id, ""), d.conversation_id,
+               d.status, d.provider, d.model, d.used_fallback,
+               d.final_text, d.applied_entity, d.applied_id,
+               user_name.get(d.created_by, ""),
+               user_name.get(d.reviewed_by, ""), d.reviewed_at,
+               d.created_at) for d in ai_drafts]),
             ("usuarios.csv",
              ["id", "login", "nome", "perfil", "ativo", "2fa_ativo",
               "criado_em"],
@@ -3235,6 +3802,9 @@ def create_app(db_url=None):
             attachment_categories=ATTACHMENT_CATEGORIES,
             attachment_max_mb=attachment_max_bytes() // (1024 * 1024) or 1,
             odonto_planned=planned,
+            pop_runs=db.scalars(select(PopChecklistRun).where(
+                PopChecklistRun.patient_id == p.id).order_by(
+                PopChecklistRun.id.desc())).all(),
             fdi_teeth=sorted(FDI_ALL),
             selected_evolution=selected_evolution)
 
@@ -3907,8 +4477,17 @@ def create_app(db_url=None):
             StockLot.expiry.is_(None), StockLot.expiry)).all()
         movements = db.scalars(select(StockMovement).order_by(
             StockMovement.id.desc()).limit(30)).all()
+        # Bloco 6: melhor preço conhecido (observação fresca) p/
+        # acompanhar o alerta de estoque mínimo.
+        best_prices = {}
+        if g.user.role in ("admin", "financeiro"):
+            for product in products:
+                best = best_price_observation(product.id)
+                if best:
+                    best_prices[product.id] = best
         return render_template("stock.html", products=products, lots=lots,
                                movements=movements, reasons=MOV_REASONS,
+                               best_prices=best_prices,
                                code=request.args.get("codigo", ""))
 
     @app.post("/estoque/produto")
@@ -8164,6 +8743,956 @@ def create_app(db_url=None):
         db.commit()
         return {"status": "ok"}
 
+    # ---------------- Bloco 6: preços / POPs / BI / IA ----------------
+    PRICE_ROLES = ("admin", "financeiro")
+    POP_READ_ROLES = ("admin", "dentista", "recepcao", "financeiro")
+    POP_RUN_ROLES = ("admin", "dentista", "recepcao")
+    BI_ROLES = ("admin", "financeiro", "dentista")
+    AI_ROLES = ("admin", "dentista", "recepcao")
+
+    def _cfg_float(name, default):
+        try:
+            return float(str(app.config.get(name) or default).replace(
+                ",", "."))
+        except (TypeError, ValueError):
+            return float(default)
+
+    # ---- 1) pesquisa de preços ----
+    def price_threshold():
+        return max(0.0, min(90.0, _cfg_float(
+            "PRICE_OPPORTUNITY_THRESHOLD_PERCENT", 10)))
+
+    def price_max_age():
+        return _cfg_int("PRICE_OBSERVATION_MAX_AGE_DAYS", 90, 1, 3650)
+
+    def product_price_refs(product):
+        lots = [lot for lot in product.lots if lot.unit_cost_cents > 0]
+        lots.sort(key=lambda lot: (lot.received_at or date.min, lot.id))
+        last = lots[-1] if lots else None
+        average = (round(sum(lot.unit_cost_cents for lot in lots)
+                         / len(lots)) if lots else 0)
+        return last, average
+
+    def best_price_observation(product_id):
+        rows = db.scalars(select(PriceObservation).where(
+            PriceObservation.product_id == product_id,
+            PriceObservation.status == "nova")).all()
+        fresh = [r for r in rows if r.is_fresh(price_max_age())
+                 and r.total_cents > 0]
+        return min(fresh, key=lambda r: r.total_cents) if fresh else None
+
+    def price_opportunities():
+        """Oportunidade = melhor preço fresco (nova) abaixo da última
+        compra (ou da média, sem última) pelo limiar configurado."""
+        threshold = price_threshold()
+        rows = []
+        for product in db.scalars(select(Product).where(
+                Product.active).order_by(Product.name)).all():
+            last, average = product_price_refs(product)
+            reference = last.unit_cost_cents if last else average
+            best = best_price_observation(product.id)
+            if not reference or not best:
+                continue
+            drop_last = (round(100 * (reference - best.total_cents)
+                               / reference, 1) if reference else 0)
+            drop_avg = (round(100 * (average - best.total_cents)
+                              / average, 1) if average else 0)
+            if drop_last >= threshold and best.total_cents < reference:
+                rows.append({"product": product, "best": best,
+                             "last_lot": last, "average_cents": average,
+                             "reference_cents": reference,
+                             "drop_last_percent": drop_last,
+                             "drop_avg_percent": drop_avg,
+                             "saving_cents": reference - best.total_cents,
+                             "low_stock": product.balance
+                             <= product.min_stock})
+        rows.sort(key=lambda r: -r["drop_last_percent"])
+        return rows
+
+    def price_collect_source(source, user_id=None):
+        """Coleta UMA fonte ativa+termos confirmados. Retorna a
+        observação criada ou levanta RuntimeError/ValueError."""
+        if not source.collect_enabled:
+            raise ValueError(
+                "coleta desligada: ative a fonte e confirme que os "
+                "termos dela permitem a consulta")
+        timeout = _cfg_int("PRICE_COLLECT_TIMEOUT", 10, 1, 60)
+        source.last_checked_at = _now()
+        try:
+            page = fetch_price_url(source.url, timeout=timeout)
+            cents = extract_price_cents(page, source.price_regex)
+            if not cents:
+                raise RuntimeError("preço não encontrado na página "
+                                   "(ajuste a regex da fonte)")
+        except (RuntimeError, ValueError) as exc:
+            source.last_error = str(exc)[:500]
+            audit("coletar preço falhou", "price_source", source.id,
+                  details=str(exc)[:300], user_id=user_id)
+            db.commit()
+            raise
+        obs = PriceObservation(
+            product_id=source.product_id, source_id=source.id,
+            supplier_name=source.name, kind="url", price_cents=cents,
+            url=source.url, observed_at=date.today(),
+            created_by=user_id)
+        db.add(obs)
+        db.flush()
+        source.last_error = ""
+        audit("coletar preço", "price_observation", obs.id,
+              details=f"fonte={source.id} preco_centavos={cents}",
+              user_id=user_id)
+        db.commit()
+        return obs
+
+    app.extensions["price_collect_active"] = lambda: [
+        price_collect_source(s) for s in db.scalars(
+            select(PriceSource).where(PriceSource.active)).all()
+        if s.collect_enabled]
+
+    @app.route("/precos")
+    @login_required(*PRICE_ROLES)
+    def prices_home():
+        products = db.scalars(select(Product).where(
+            Product.active).order_by(Product.name)).all()
+        product_rows = []
+        for product in products:
+            last, average = product_price_refs(product)
+            product_rows.append({
+                "product": product, "last_lot": last,
+                "average_cents": average,
+                "best": best_price_observation(product.id),
+                "low_stock": product.balance <= product.min_stock})
+        observations = db.scalars(select(PriceObservation).order_by(
+            PriceObservation.observed_at.desc(),
+            PriceObservation.id.desc()).limit(200)).all()
+        sources = db.scalars(select(PriceSource).order_by(
+            PriceSource.name)).all()
+        audit("visualizar preços", "precos")
+        db.commit()
+        return render_template(
+            "precos.html", products=products, product_rows=product_rows,
+            opportunities=price_opportunities(),
+            observations=observations, sources=sources,
+            threshold=price_threshold(), max_age=price_max_age(),
+            source_kinds=PRICE_SOURCE_KINDS,
+            obs_kinds=PRICE_OBS_KINDS, obs_status=PRICE_OBS_STATUS)
+
+    @app.post("/precos/observacao")
+    @login_required(*PRICE_ROLES)
+    def price_observation_new():
+        try:
+            product_id = int(request.form["product_id"])
+            price = parse_money(request.form.get("price", ""))
+            freight = parse_money(request.form.get("freight", ""))
+            observed = date.fromisoformat(
+                request.form.get("observed_at") or date.today().isoformat())
+            valid_raw = request.form.get("valid_until", "")
+            valid_until = (date.fromisoformat(valid_raw)
+                           if valid_raw else None)
+        except (KeyError, ValueError):
+            flash("Dados da observação inválidos.", "erro")
+            return redirect(url_for("prices_home"))
+        product = db.get(Product, product_id)
+        if not product or price <= 0:
+            flash("Selecione o produto e preço maior que zero.", "erro")
+            return redirect(url_for("prices_home"))
+        kind = request.form.get("kind", "manual")
+        if kind not in ("manual", "representante"):
+            kind = "manual"
+        obs = PriceObservation(
+            product_id=product.id, kind=kind, price_cents=price,
+            freight_cents=freight,
+            supplier_name=request.form.get("supplier_name", "").strip(),
+            url=request.form.get("url", "").strip()[:1000],
+            notes=request.form.get("notes", "").strip(),
+            observed_at=observed, valid_until=valid_until,
+            created_by=g.user.id)
+        db.add(obs)
+        db.flush()
+        audit("registrar preço", "price_observation", obs.id,
+              details=f"produto={product.id} tipo={kind} "
+                      f"preco_centavos={price}")
+        db.commit()
+        flash(f"Preço de {product.name} registrado: "
+              f"{fmt_money(obs.total_cents)}.", "ok")
+        return redirect(url_for("prices_home"))
+
+    @app.post("/precos/importar-csv")
+    @login_required(*PRICE_ROLES)
+    def price_import_csv():
+        """CSV ';' ou ',': produto;preco;fornecedor;data;url;frete;
+        validade (cabeçalho opcional; produto por nome ou id)."""
+        upload = request.files.get("arquivo")
+        raw = ""
+        if upload and upload.filename:
+            raw = upload.read().decode("utf-8-sig", "replace")
+        else:
+            raw = request.form.get("csv_text", "")
+        if not raw.strip():
+            flash("Envie o arquivo CSV ou cole o conteúdo.", "erro")
+            return redirect(url_for("prices_home"))
+        products = db.scalars(select(Product).where(
+            Product.active)).all()
+        by_name = {_strip_accents(p.name).lower(): p for p in products}
+        by_id = {p.id: p for p in products}
+        delimiter = ";" if ";" in raw.splitlines()[0] else ","
+        created, errors = 0, []
+        for line_no, row in enumerate(
+                csv.reader(io.StringIO(raw), delimiter=delimiter), 1):
+            if not row or not any(c.strip() for c in row):
+                continue
+            first = _strip_accents(row[0]).lower().strip()
+            if first in ("produto", "product", "nome"):
+                continue
+            try:
+                product = by_name.get(first)
+                if product is None and row[0].strip().isdigit():
+                    product = by_id.get(int(row[0].strip()))
+                if product is None:
+                    raise ValueError(f"produto não encontrado: {row[0]}")
+                price = parse_money(row[1] if len(row) > 1 else "")
+                if price <= 0:
+                    raise ValueError("preço inválido")
+                observed = (date.fromisoformat(row[3].strip())
+                            if len(row) > 3 and row[3].strip()
+                            else date.today())
+                freight = (parse_money(row[5]) if len(row) > 5
+                           and row[5].strip() else 0)
+                valid_until = (date.fromisoformat(row[6].strip())
+                               if len(row) > 6 and row[6].strip()
+                               else None)
+            except (ValueError, IndexError) as exc:
+                errors.append(f"linha {line_no}: {exc}")
+                continue
+            db.add(PriceObservation(
+                product_id=product.id, kind="csv", price_cents=price,
+                freight_cents=freight,
+                supplier_name=row[2].strip() if len(row) > 2 else "",
+                url=row[4].strip()[:1000] if len(row) > 4 else "",
+                observed_at=observed, valid_until=valid_until,
+                created_by=g.user.id))
+            created += 1
+        audit("importar preços csv", "price_observation",
+              details=f"criadas={created} erros={len(errors)}")
+        db.commit()
+        flash(f"Importação de preços: {created} observação(ões) criada(s)"
+              + (f"; {len(errors)} linha(s) recusada(s): "
+                 + "; ".join(errors[:5]) if errors else "."),
+              "ok" if created else "erro")
+        return redirect(url_for("prices_home"))
+
+    @app.post("/precos/observacao/<int:oid>/status")
+    @login_required(*PRICE_ROLES)
+    def price_observation_status(oid):
+        obs = db.get(PriceObservation, oid) or abort(404)
+        status = request.form.get("status", "")
+        if status not in PRICE_OBS_STATUS:
+            flash("Status inválido.", "erro")
+            return redirect(url_for("prices_home"))
+        obs.status = status
+        obs.status_by = g.user.id
+        obs.status_at = _now()
+        audit(f"preço {status}", "price_observation", obs.id)
+        db.commit()
+        flash(f"Observação marcada como {status}.", "ok")
+        return redirect(url_for("prices_home"))
+
+    @app.post("/precos/fonte")
+    @login_required(*PRICE_ROLES)
+    def price_source_new():
+        try:
+            product_id = int(request.form["product_id"])
+        except (KeyError, ValueError):
+            flash("Selecione o produto da fonte.", "erro")
+            return redirect(url_for("prices_home"))
+        name = request.form.get("name", "").strip()
+        product = db.get(Product, product_id)
+        if not product or len(name) < 2:
+            flash("Informe produto e nome da fonte.", "erro")
+            return redirect(url_for("prices_home"))
+        kind = request.form.get("kind", "site")
+        source = PriceSource(
+            product_id=product.id, name=name,
+            kind=kind if kind in PRICE_SOURCE_KINDS else "site",
+            url=request.form.get("url", "").strip()[:1000],
+            price_regex=request.form.get("price_regex", "").strip()[:500],
+            # Nasce desligada; ativar exige termos confirmados.
+            active=False, terms_confirmed=False,
+            notes=request.form.get("notes", "").strip(),
+            created_by=g.user.id)
+        db.add(source)
+        db.flush()
+        audit("cadastrar fonte de preço", "price_source", source.id)
+        db.commit()
+        flash("Fonte cadastrada (coleta desligada). Para coletar, "
+              "confirme os termos e ative.", "ok")
+        return redirect(url_for("prices_home"))
+
+    @app.post("/precos/fonte/<int:sid>/ativacao")
+    @login_required(*PRICE_ROLES)
+    def price_source_activation(sid):
+        source = db.get(PriceSource, sid) or abort(404)
+        activate = request.form.get("active") == "1"
+        terms = request.form.get("terms_confirmed") == "1"
+        if activate and not (terms or source.terms_confirmed):
+            flash("Para ativar a coleta, confirme que os termos da "
+                  "fonte permitem a consulta automática.", "erro")
+            return redirect(url_for("prices_home"))
+        if activate and not source.url:
+            flash("Fonte sem URL não coleta.", "erro")
+            return redirect(url_for("prices_home"))
+        source.active = activate
+        source.terms_confirmed = terms or source.terms_confirmed
+        if not activate and request.form.get("terms_confirmed") == "0":
+            source.terms_confirmed = False
+        audit("ativar fonte de preço" if activate
+              else "desativar fonte de preço", "price_source", source.id,
+              details=f"termos_confirmados={source.terms_confirmed}")
+        db.commit()
+        flash("Coleta da fonte " + ("ativada." if activate
+                                    else "desativada."), "ok")
+        return redirect(url_for("prices_home"))
+
+    @app.post("/precos/fonte/<int:sid>/coletar")
+    @login_required(*PRICE_ROLES)
+    def price_source_collect(sid):
+        source = db.get(PriceSource, sid) or abort(404)
+        try:
+            obs = price_collect_source(source, user_id=g.user.id)
+        except (RuntimeError, ValueError) as exc:
+            flash(str(exc), "erro")
+            return redirect(url_for("prices_home"))
+        flash(f"Coleta registrada: {obs.product.name} a "
+              f"{fmt_money(obs.total_cents)} em {source.name}.", "ok")
+        return redirect(url_for("prices_home"))
+
+    # ---- 2) POPs/checklists embutidos ----
+    def pop_library():
+        base = app.config.get("POPS_DIR") or None
+        return load_pop_library(base)
+
+    def pop_area(slug):
+        for area in pop_library():
+            if area["slug"] == slug:
+                return area
+        return None
+
+    @app.route("/pops")
+    @login_required(*POP_READ_ROLES)
+    def pops_home():
+        query = request.args.get("q", "").strip()
+        areas = pop_library()
+        results = []
+        if query:
+            needle = _strip_accents(query).lower()
+            for area in areas:
+                for section in area["sections"]:
+                    if needle in _strip_accents(section).lower():
+                        results.append({"area": area, "section": section,
+                                        "snippet": ""})
+                for checklist in area["checklists"]:
+                    if needle in _strip_accents(
+                            checklist["title"]).lower():
+                        results.append({"area": area,
+                                        "section": "Checklist: "
+                                        + checklist["title"],
+                                        "snippet": ""})
+                if not any(r["area"] is area for r in results):
+                    pos = _strip_accents(area["text"]).lower().find(needle)
+                    if pos >= 0:
+                        results.append({
+                            "area": area, "section": "texto do POP",
+                            "snippet": area["text"][max(0, pos - 80):
+                                                    pos + 160]})
+        runs = db.scalars(select(PopChecklistRun).order_by(
+            PopChecklistRun.id.desc()).limit(30)).all()
+        return render_template("pop_biblioteca.html", areas=areas,
+                               q=query, results=results[:60], runs=runs,
+                               pop_status=POP_STATUS_LABEL)
+
+    @app.route("/pops/<slug>")
+    @login_required(*POP_READ_ROLES)
+    def pop_detail(slug):
+        area = pop_area(slug) or abort(404)
+        patients_all = db.scalars(select(Patient).where(
+            Patient.active).order_by(Patient.name)).all()
+        appointments = db.scalars(select(Appointment).where(
+            Appointment.status.in_(["agendado", "confirmado", "atendido"]),
+            Appointment.starts_at >= datetime.now() - timedelta(days=7)
+            ).order_by(Appointment.starts_at).limit(100)).all()
+        audit("visualizar pop", "pop", details=f"area={slug}")
+        db.commit()
+        return render_template(
+            "pop_area.html", area=area, html=md_to_html(area["text"]),
+            patients=patients_all, appointments=appointments,
+            pop_status=POP_STATUS_LABEL,
+            can_run=g.user.role in POP_RUN_ROLES)
+
+    @app.post("/pops/<slug>/checklist")
+    @login_required(*POP_RUN_ROLES)
+    def pop_checklist_new(slug):
+        area = pop_area(slug) or abort(404)
+        try:
+            index = int(request.form.get("checklist_index", ""))
+            checklist = area["checklists"][index]
+        except (ValueError, IndexError):
+            flash("Checklist não encontrado nesta área.", "erro")
+            return redirect(url_for("pop_detail", slug=slug))
+        patient = None
+        if request.form.get("patient_id"):
+            try:
+                patient = db.get(Patient,
+                                 int(request.form["patient_id"]))
+            except ValueError:
+                patient = None
+            if not patient:
+                flash("Paciente inválido.", "erro")
+                return redirect(url_for("pop_detail", slug=slug))
+        appointment = None
+        if request.form.get("appointment_id"):
+            try:
+                appointment = db.get(
+                    Appointment, int(request.form["appointment_id"]))
+            except ValueError:
+                appointment = None
+            if appointment and patient and \
+                    appointment.patient_id != patient.id:
+                flash("Atendimento não é desse paciente.", "erro")
+                return redirect(url_for("pop_detail", slug=slug))
+            if appointment and not patient:
+                patient = appointment.patient
+        responsible = None
+        if request.form.get("responsible_id"):
+            try:
+                responsible = db.get(
+                    User, int(request.form["responsible_id"]))
+            except ValueError:
+                responsible = None
+        run = PopChecklistRun(
+            area=slug, title=checklist["title"],
+            patient_id=patient.id if patient else None,
+            appointment_id=appointment.id if appointment else None,
+            responsible_id=(responsible.id if responsible
+                            else g.user.id),
+            created_by=g.user.id)
+        db.add(run)
+        db.flush()
+        for position, text_value in enumerate(checklist["itens"]):
+            db.add(PopChecklistItem(run_id=run.id, position=position,
+                                    text=text_value))
+        audit("iniciar checklist pop", "pop_checklist_run", run.id,
+              details=f"area={slug} paciente={run.patient_id}")
+        db.commit()
+        return redirect(url_for("pop_checklist_detail", rid=run.id))
+
+    @app.route("/pops/checklist/<int:rid>")
+    @login_required(*POP_READ_ROLES)
+    def pop_checklist_detail(rid):
+        run = db.get(PopChecklistRun, rid) or abort(404)
+        staff = db.scalars(select(User).where(User.active).order_by(
+            User.name)).all()
+        return render_template("pop_checklist.html", run=run, staff=staff,
+                               pop_status=POP_STATUS_LABEL,
+                               can_run=g.user.role in POP_RUN_ROLES)
+
+    @app.post("/pops/checklist/<int:rid>/salvar")
+    @login_required(*POP_RUN_ROLES)
+    def pop_checklist_save(rid):
+        run = db.get(PopChecklistRun, rid) or abort(404)
+        if run.status != "aberta":
+            flash("Checklist já encerrado.", "erro")
+            return redirect(url_for("pop_checklist_detail", rid=rid))
+        done_ids = set()
+        for raw in request.form.getlist("done"):
+            try:
+                done_ids.add(int(raw))
+            except ValueError:
+                pass
+        for item in run.items:
+            was_done = item.done
+            item.done = item.id in done_ids
+            if item.done and not was_done:
+                item.done_by = g.user.id
+                item.done_at = _now()
+            elif not item.done:
+                item.done_by = None
+                item.done_at = None
+            item.notes = request.form.get(
+                f"notes_{item.id}", "").strip()[:500]
+        if request.form.get("responsible_id"):
+            try:
+                responsible = db.get(
+                    User, int(request.form["responsible_id"]))
+                if responsible:
+                    run.responsible_id = responsible.id
+            except ValueError:
+                pass
+        run.notes = request.form.get("notes", "").strip()
+        audit("salvar checklist pop", "pop_checklist_run", run.id,
+              details=f"feitos={run.done_count}/{len(run.items)}")
+        db.commit()
+        flash("Checklist salvo.", "ok")
+        return redirect(url_for("pop_checklist_detail", rid=rid))
+
+    @app.post("/pops/checklist/<int:rid>/concluir")
+    @login_required(*POP_RUN_ROLES)
+    def pop_checklist_complete(rid):
+        run = db.get(PopChecklistRun, rid) or abort(404)
+        if run.status != "aberta":
+            flash("Checklist já encerrado.", "erro")
+            return redirect(url_for("pop_checklist_detail", rid=rid))
+        pending = [i for i in run.items if not i.done]
+        justification = request.form.get("justification", "").strip()
+        if pending and not justification:
+            flash(f"Faltam {len(pending)} item(ns). Marque todos ou "
+                  "justifique a conclusão parcial.", "erro")
+            return redirect(url_for("pop_checklist_detail", rid=rid))
+        if run.patient_id and g.user.role not in ("admin", "dentista"):
+            flash("Checklist vinculado a paciente só é concluído por "
+                  "dentista/admin (vira registro no prontuário).",
+                  "erro")
+            return redirect(url_for("pop_checklist_detail", rid=rid))
+        run.status = "concluida"
+        run.completed_by = g.user.id
+        run.completed_at = _now()
+        if justification:
+            run.notes = ((run.notes + "\n") if run.notes else "") + \
+                "Conclusão parcial justificada: " + justification
+        if run.patient_id:
+            summary = [f"Checklist POP {run.area_label} — {run.title} "
+                       f"({run.done_count}/{len(run.items)} itens)"]
+            summary += [f"{'[x]' if i.done else '[ ]'} {i.text}"
+                        + (f" — {i.notes}" if i.notes else "")
+                        for i in run.items]
+            if run.notes:
+                summary.append("Observações: " + run.notes)
+            summary.append(POP_STATUS_LABEL)
+            evolution = Evolution(
+                patient_id=run.patient_id, dentist_id=g.user.id,
+                procedure=f"Checklist POP: {run.title}"[:200],
+                notes="\n".join(summary))
+            db.add(evolution)
+            db.flush()
+            run.evolution_id = evolution.id
+        audit("concluir checklist pop", "pop_checklist_run", run.id,
+              details=f"feitos={run.done_count}/{len(run.items)} "
+                      f"paciente={run.patient_id} "
+                      f"evolucao={run.evolution_id}")
+        db.commit()
+        flash("Checklist concluído"
+              + (" e registrado no prontuário." if run.evolution_id
+                 else "."), "ok")
+        return redirect(url_for("pop_checklist_detail", rid=rid))
+
+    @app.post("/pops/checklist/<int:rid>/cancelar")
+    @login_required(*POP_RUN_ROLES)
+    def pop_checklist_cancel(rid):
+        run = db.get(PopChecklistRun, rid) or abort(404)
+        if run.status == "aberta":
+            run.status = "cancelada"
+            audit("cancelar checklist pop", "pop_checklist_run", run.id)
+            db.commit()
+            flash("Checklist cancelado.", "ok")
+        return redirect(url_for("pop_checklist_detail", rid=rid))
+
+    # ---- 3) BI / alertas acionáveis ----
+    def bi_data(user):
+        today = date.today()
+        is_dentist = user.role == "dentista"
+        can_finance = user.role in ("admin", "financeiro")
+        alert_days = _cfg_int("INSURANCE_ALERT_DAYS", 7, 0, 365)
+        expiry_days = _cfg_int("BI_EXPIRY_DAYS", 30, 0, 365)
+        horizon = today + timedelta(days=alert_days)
+
+        appts = db.scalars(select(Appointment).order_by(
+            Appointment.starts_at.desc())).all()
+        if is_dentist:
+            appts = [a for a in appts if a.dentist_id == user.id]
+        recent = [a for a in appts
+                  if a.starts_at.date() >= today - timedelta(days=90)
+                  and a.starts_at.date() <= today
+                  and a.status in ("atendido", "faltou")]
+        no_shows = [a for a in recent if a.status == "faltou"]
+        no_show_rate = (round(100 * len(no_shows) / len(recent))
+                        if recent else 0)
+
+        budgets = db.scalars(select(Budget).order_by(
+            Budget.created_at.desc())).all()
+        if is_dentist:
+            budgets = [b for b in budgets if b.dentist_id == user.id]
+        stale = [b for b in budgets if crm_is_stale(b)]
+        conversion = crm_conversion(budgets)
+        funnel_counts = {stage: 0 for stage in CRM_STAGES}
+        for budget in budgets:
+            funnel_counts[crm_stage_of(budget)] = \
+                funnel_counts.get(crm_stage_of(budget), 0) + 1
+
+        data = {
+            "is_dentist": is_dentist, "can_finance": can_finance,
+            "alert_days": alert_days, "expiry_days": expiry_days,
+            "no_shows": no_shows[:15], "no_show_total": len(no_shows),
+            "attended_total": len(recent) - len(no_shows),
+            "no_show_rate": no_show_rate,
+            "stale_budgets": stale[:15], "stale_total": len(stale),
+            "stale_days": _cfg_int("CRM_STALE_BUDGET_DAYS", 7, 0, 3650),
+            "conversion": conversion, "funnel_counts": funnel_counts,
+            "funnel_labels": CRM_STAGE_LABELS,
+        }
+        # Ocupação: minutos agendados nos próximos 7/30 dias sobre
+        # 8h por dia útil por dentista ativo (aproximação documentada).
+        dentists = db.scalars(select(User).where(
+            User.active, User.role == "dentista")).all()
+        if is_dentist:
+            dentists = [user]
+        occupancy = []
+        for days in (7, 30):
+            end = today + timedelta(days=days)
+            booked_min = sum(
+                a.duration_min or 30 for a in appts
+                if a.status in ("agendado", "confirmado")
+                and today <= a.starts_at.date() < end)
+            weekdays = sum(1 for offset in range(days)
+                           if (today + timedelta(days=offset)).weekday()
+                           < 5)
+            capacity = weekdays * 8 * 60 * max(1, len(dentists))
+            occupancy.append({
+                "days": days, "booked_min": booked_min,
+                "capacity_min": capacity,
+                "percent": round(100 * booked_min / capacity)
+                if capacity else 0,
+                "appointments": sum(
+                    1 for a in appts
+                    if a.status in ("agendado", "confirmado")
+                    and today <= a.starts_at.date() < end)})
+        data["occupancy"] = occupancy
+        data["dentist_count"] = len(dentists)
+
+        if can_finance:
+            glosas = db.scalars(select(InsuranceGlosa).where(
+                InsuranceGlosa.status.in_(["aberta", "em_recurso"]),
+                InsuranceGlosa.appeal_deadline.is_not(None),
+                InsuranceGlosa.appeal_deadline <= horizon).order_by(
+                InsuranceGlosa.appeal_deadline)).all()
+            authorizations = db.scalars(select(AuthorizationRequest).where(
+                AuthorizationRequest.status == "autorizada",
+                AuthorizationRequest.valid_until.is_not(None),
+                AuthorizationRequest.valid_until <= horizon).order_by(
+                AuthorizationRequest.valid_until)).all()
+            products = db.scalars(select(Product).where(
+                Product.active).order_by(Product.name)).all()
+            low_stock = []
+            for product in products:
+                if product.balance <= product.min_stock:
+                    low_stock.append({
+                        "product": product,
+                        "best": best_price_observation(product.id)})
+            expiring = db.scalars(select(StockLot).where(
+                StockLot.qty_balance > 0,
+                StockLot.expiry.is_not(None),
+                StockLot.expiry <= today + timedelta(days=expiry_days)
+                ).order_by(StockLot.expiry)).all()
+            cashflow = []
+            payments = db.scalars(select(Payment)).all()
+            approved = [b for b in db.scalars(select(Budget)).all()
+                        if crm_stage_of(b) in ("aprovado", "concluido")]
+            paid_by_budget = {}
+            for payment in payments:
+                if payment.budget_id:
+                    paid_by_budget[payment.budget_id] = \
+                        paid_by_budget.get(payment.budget_id, 0) \
+                        + payment.amount_cents
+            receivable = sum(max(0, b.total_cents
+                                 - paid_by_budget.get(b.id, 0))
+                             for b in approved)
+            guides_pending = db.scalars(select(InsuranceGuide).where(
+                InsuranceGuide.status.in_(
+                    ["pronta", "enviada", "parcial", "glosada"]))).all()
+            insurance_pending = sum(
+                max(0, g.total_cents - (g.received_cents or 0))
+                for g in guides_pending)
+            for days in (30, 60, 90):
+                received = sum(p.amount_cents for p in payments
+                               if today - timedelta(days=days)
+                               <= p.paid_at <= today)
+                cashflow.append({"days": days, "received_cents": received,
+                                 "receivable_cents": receivable,
+                                 "insurance_pending_cents":
+                                 insurance_pending})
+            data.update({
+                "glosas": glosas[:15], "glosas_total": len(glosas),
+                "authorizations": authorizations[:15],
+                "authorizations_total": len(authorizations),
+                "low_stock": low_stock, "expiring_lots": expiring[:15],
+                "expiring_total": len(expiring), "cashflow": cashflow,
+                "guides_pending_total": len(guides_pending),
+                "price_opportunities": price_opportunities()[:10],
+            })
+        # Recall devido: admin vê tudo; dentista só pacientes que ele
+        # atendeu; financeiro não vê (dado operacional/clínico).
+        if user.role in ("admin", "dentista"):
+            recall_rows = crm_segments().get("ultima_visita", [])
+            if is_dentist:
+                my_patients = {a.patient_id for a in appts}
+                recall_rows = [row for row in recall_rows
+                               if row[0].id in my_patients]
+            data["recall_due"] = recall_rows[:15]
+            data["recall_total"] = len(recall_rows)
+        return data
+
+    @app.route("/bi")
+    @login_required(*BI_ROLES)
+    def bi_home():
+        audit("visualizar bi", "bi")
+        db.commit()
+        return render_template("bi.html", bi=bi_data(g.user))
+
+    # ---- 4) IA assistiva com revisão humana ----
+    def ai_configured():
+        return bool(_cfg("AI_API_URL") and _cfg("AI_API_KEY")
+                    and _cfg("AI_MODEL"))
+
+    def ai_generate(kind, input_text, context=None):
+        """Retorna (texto, provedor, modelo, usou_fallback).
+        Sem chave: template local. Com chave: cliente genérico
+        OpenAI-compatível (POST /chat/completions). A chave vai só no
+        header e nunca é gravada/logada."""
+        context = context or {}
+        if not ai_configured():
+            return (ai_fallback_draft(kind, input_text, context),
+                    "modelo local (template)", "", True)
+        prompts = {
+            "evolucao": "Você ajuda um dentista a transformar notas "
+                        "digitadas em rascunho de evolução clínica em "
+                        "pt-BR. Não invente achados, diagnóstico nem "
+                        "conduta; marque o que falta completar. É um "
+                        "rascunho para revisão humana.",
+            "resumo_whatsapp": "Resuma a conversa de WhatsApp da "
+                               "clínica em pt-BR: pedido do paciente, "
+                               "urgência aparente, o que já foi "
+                               "respondido e próximo passo sugerido. "
+                               "Não diagnostique nem prometa preço.",
+            "triagem": "Sugira a triagem da demanda de WhatsApp em "
+                       "pt-BR respondendo exatamente nas linhas: "
+                       "'Categoria: <agendamento|orcamento|duvida|"
+                       "urgencia|convenio|outro>', 'Prioridade: "
+                       "<normal|alta|urgente>' e 'Resumo: <uma frase>'. "
+                       "É sugestão para confirmação humana.",
+        }
+        url = _cfg("AI_API_URL").rstrip("/")
+        if not url.endswith("/chat/completions"):
+            url += "/chat/completions"
+        payload = {"model": _cfg("AI_MODEL"), "temperature": 0.2,
+                   "messages": [
+                       {"role": "system",
+                        "content": prompts.get(kind, prompts["triagem"])},
+                       {"role": "user", "content": input_text[:12000]}]}
+        status, data = provider_http_json(
+            "POST", url, _cfg("AI_API_KEY"), payload,
+            timeout=_cfg_int("AI_TIMEOUT", 30, 1, 300))
+        if status >= 400:
+            raise RuntimeError(
+                f"provedor de IA respondeu {status}: "
+                f"{_provider_pick(data, 'erro', 'error', 'message')}")
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            content = _provider_pick(data, "content", "text", "resposta")
+        if not str(content).strip():
+            raise RuntimeError("provedor de IA devolveu resposta vazia")
+        return (str(content).strip(),
+                _cfg("AI_PROVIDER") or "openai-compativel",
+                _cfg("AI_MODEL"), False)
+
+    def ai_create_draft(kind, input_text, patient=None, conversation=None,
+                        context=None):
+        text_value, provider, model, fallback = ai_generate(
+            kind, input_text, context)
+        draft = AiDraft(
+            kind=kind,
+            patient_id=patient.id if patient else (
+                conversation.patient_id if conversation else None),
+            conversation_id=conversation.id if conversation else None,
+            input_text=(input_text or "")[:12000], draft_text=text_value,
+            provider=provider, model=model, used_fallback=fallback,
+            created_by=g.user.id)
+        db.add(draft)
+        db.flush()
+        audit("gerar rascunho ia", "ai_draft", draft.id,
+              details=f"tipo={kind} provedor={provider} modelo={model} "
+                      f"fallback={fallback}")
+        db.commit()
+        return draft
+
+    @app.route("/ia")
+    @login_required(*AI_ROLES)
+    def ai_home():
+        query = select(AiDraft).order_by(AiDraft.id.desc()).limit(100)
+        if g.user.role != "admin":
+            query = query.where(AiDraft.created_by == g.user.id)
+        drafts = db.scalars(query).all()
+        patients_all = db.scalars(select(Patient).where(
+            Patient.active).order_by(Patient.name)).all()
+        return render_template("ia.html", drafts=drafts,
+                               patients=patients_all,
+                               ai_configured=ai_configured(),
+                               ai_provider=_cfg("AI_PROVIDER"),
+                               ai_model=_cfg("AI_MODEL"))
+
+    @app.post("/ia/evolucao")
+    @login_required("admin", "dentista")
+    def ai_evolution_draft():
+        try:
+            patient = db.get(Patient, int(request.form["patient_id"]))
+        except (KeyError, ValueError):
+            patient = None
+        notes = request.form.get("notes", "").strip()
+        if not patient or not notes:
+            flash("Selecione o paciente e digite as notas da evolução.",
+                  "erro")
+            return redirect(url_for("ai_home"))
+        try:
+            draft = ai_create_draft(
+                "evolucao", notes, patient=patient,
+                context={"patient_name": patient.name})
+        except RuntimeError as exc:
+            flash(str(exc), "erro")
+            return redirect(url_for("ai_home"))
+        flash("Rascunho gerado. Revise/edite e aprove — nada entra no "
+              "prontuário sem a sua aprovação.", "ok")
+        return redirect(url_for("ai_draft_detail", did=draft.id))
+
+    def ai_conversation_input(conv, limit=30):
+        lines = []
+        for message in conv.messages[-limit:]:
+            who = "Paciente" if message.direction == "in" else "Clínica"
+            lines.append(f"{who}: {message.body}")
+        return "\n".join(lines)
+
+    @app.post("/ia/whatsapp/<int:cid>/resumo")
+    @login_required(*AI_ROLES)
+    def ai_whatsapp_summary(cid):
+        conv = db.get(WaConversation, cid) or abort(404)
+        try:
+            draft = ai_create_draft(
+                "resumo_whatsapp", ai_conversation_input(conv),
+                conversation=conv)
+        except RuntimeError as exc:
+            flash(str(exc), "erro")
+            return redirect(url_for("whatsapp_detail", cid=cid))
+        flash("Resumo em rascunho para revisão — nada foi enviado ao "
+              "paciente.", "ok")
+        return redirect(url_for("ai_draft_detail", did=draft.id))
+
+    @app.post("/ia/whatsapp/<int:cid>/triagem")
+    @login_required(*AI_ROLES)
+    def ai_whatsapp_triage(cid):
+        conv = db.get(WaConversation, cid) or abort(404)
+        input_text = ai_conversation_input(conv)
+        intent, _appt = classify_intent(input_text)
+        category, priority = INTENTS.get(intent, ("outro", "normal"))
+        try:
+            draft = ai_create_draft(
+                "triagem", input_text, conversation=conv,
+                context={"category": category, "priority": priority})
+        except RuntimeError as exc:
+            flash(str(exc), "erro")
+            return redirect(url_for("whatsapp_detail", cid=cid))
+        flash("Triagem sugerida em rascunho — só vale após revisão e "
+              "aprovação humana.", "ok")
+        return redirect(url_for("ai_draft_detail", did=draft.id))
+
+    def ai_visible_draft(did):
+        draft = db.get(AiDraft, did) or abort(404)
+        if g.user.role != "admin" and draft.created_by != g.user.id:
+            abort(403, "Este rascunho é de outro usuário.")
+        return draft
+
+    @app.route("/ia/<int:did>")
+    @login_required(*AI_ROLES)
+    def ai_draft_detail(did):
+        return render_template("ia_rascunho.html",
+                               draft=ai_visible_draft(did),
+                               ai_configured=ai_configured())
+
+    @app.post("/ia/<int:did>/aprovar")
+    @login_required(*AI_ROLES)
+    def ai_draft_approve(did):
+        draft = ai_visible_draft(did)
+        if draft.status != "rascunho":
+            flash("Este rascunho já foi revisado.", "erro")
+            return redirect(url_for("ai_draft_detail", did=did))
+        edited = request.form.get("edited_text", "").strip()
+        if not edited:
+            flash("O texto final não pode ficar vazio.", "erro")
+            return redirect(url_for("ai_draft_detail", did=did))
+        if request.form.get("confirm_review") != "1":
+            flash("Marque que você revisou o rascunho — aprovação "
+                  "humana é obrigatória.", "erro")
+            return redirect(url_for("ai_draft_detail", did=did))
+        draft.edited_text = edited
+        draft.status = "aprovado"
+        draft.reviewed_by = g.user.id
+        draft.reviewed_at = _now()
+        if draft.kind == "evolucao":
+            if g.user.role not in ("admin", "dentista"):
+                flash("Evolução só é aprovada por dentista/admin.",
+                      "erro")
+                return redirect(url_for("ai_draft_detail", did=did))
+            if not draft.patient_id:
+                flash("Rascunho sem paciente não vira evolução.", "erro")
+                return redirect(url_for("ai_draft_detail", did=did))
+            evolution = Evolution(
+                patient_id=draft.patient_id, dentist_id=g.user.id,
+                procedure="Evolução (rascunho assistido, revisado)",
+                notes=edited)
+            db.add(evolution)
+            db.flush()
+            draft.applied_entity = "evolution"
+            draft.applied_id = evolution.id
+        elif draft.kind == "triagem" and draft.conversation_id:
+            category, priority, summary = "outro", "normal", edited[:300]
+            for line in edited.splitlines():
+                low = _strip_accents(line).lower()
+                if low.startswith("categoria:"):
+                    value = low.split(":", 1)[1].strip()
+                    if value in CATEGORY_LABELS:
+                        category = value
+                elif low.startswith("prioridade:"):
+                    value = low.split(":", 1)[1].strip()
+                    if value in ("normal", "alta", "urgente"):
+                        priority = value
+                elif low.startswith("resumo:"):
+                    summary = line.split(":", 1)[1].strip()[:500]
+            demand = wa_upsert_demand(draft.conversation, category,
+                                      priority, summary)
+            draft.applied_entity = "wa_demand"
+            draft.applied_id = demand.id
+        # resumo_whatsapp aprovado = só registrado; nunca envia nada.
+        audit("aprovar rascunho ia", "ai_draft", draft.id,
+              details=f"tipo={draft.kind} aplicado="
+                      f"{draft.applied_entity}:{draft.applied_id} "
+                      f"fallback={draft.used_fallback}")
+        db.commit()
+        flash("Rascunho aprovado e aplicado conforme o tipo. Nenhuma "
+              "mensagem foi enviada automaticamente.", "ok")
+        return redirect(url_for("ai_draft_detail", did=did))
+
+    @app.post("/ia/<int:did>/rejeitar")
+    @login_required(*AI_ROLES)
+    def ai_draft_reject(did):
+        draft = ai_visible_draft(did)
+        if draft.status == "rascunho":
+            draft.status = "rejeitado"
+            draft.edited_text = request.form.get(
+                "edited_text", draft.edited_text).strip()
+            draft.reviewed_by = g.user.id
+            draft.reviewed_at = _now()
+            audit("rejeitar rascunho ia", "ai_draft", draft.id)
+            db.commit()
+            flash("Rascunho rejeitado; nada foi aplicado.", "ok")
+        return redirect(url_for("ai_draft_detail", did=did))
+
+
     @app.get("/saude")
     def health():
         return {"status": "ok"}
@@ -8182,6 +9711,16 @@ if __name__ == "__main__":
             sent, skipped = app.extensions[
                 "wa_send_pending_confirmations"]()
             print(f"confirmacoes whatsapp: enviadas={sent} ignoradas={skipped}")
+    elif len(sys.argv) > 1 and sys.argv[1] == "precos-coletar":
+        # Rotina para cron: coleta só fontes ativas com termos
+        # confirmados (coleta nasce desligada, ver README Bloco 6).
+        # docker compose exec app python app.py precos-coletar
+        with app.app_context():
+            try:
+                collected = app.extensions["price_collect_active"]()
+                print(f"precos coletados: {len(collected)}")
+            except (RuntimeError, ValueError) as exc:
+                print(f"coleta de precos falhou: {exc}")
     elif len(sys.argv) > 1 and sys.argv[1] == "crm-expirar-ofertas":
         # Rotina para cron: expira ofertas de encaixe vencidas.
         # docker compose exec app python app.py crm-expirar-ofertas

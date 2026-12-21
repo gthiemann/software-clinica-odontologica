@@ -1,0 +1,48 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ draft.kind_label }} #{{ draft.id }}</h1>
+<div class="alerta erro">⚠️ Rascunho assistido — <strong>revisão humana
+obrigatória</strong>. {% if draft.kind == 'evolucao' %}Só vira evolução no
+prontuário após a sua aprovação.{% elif draft.kind == 'triagem' %}Só vira
+triagem da demanda após a sua aprovação.{% else %}Resumo aprovado fica só
+registrado; nunca é enviado ao paciente.{% endif %}</div>
+<p><a href="{{ url_for('ai_home') }}">← rascunhos de IA</a> ·
+Status <span class="status">{{ draft.status }}</span> ·
+{% if draft.used_fallback %}Gerado por <strong>modelo local</strong> (IA desligada/sem chave)
+{% else %}Gerado por {{ draft.provider }} · modelo <code>{{ draft.model }}</code>{% endif %}
+{% if draft.patient %} · Paciente: {{ draft.patient.name }}{% endif %}
+{% if draft.conversation %} · Conversa: <a href="{{ url_for('whatsapp_detail', cid=draft.conversation_id) }}">{{ draft.conversation.display_name }}</a>{% endif %}
+{% if draft.reviewed_at %} · Revisado {{ draft.reviewed_at|localtime }} por {{ draft.reviewer.name if draft.reviewer else '' }}{% endif %}
+{% if draft.applied_entity %} · Aplicado em {{ draft.applied_entity }} #{{ draft.applied_id }}{% endif %}
+</p>
+<section class="cartao">
+<h2>Entrada (o que foi usado)</h2>
+<pre>{{ draft.input_text }}</pre>
+<h2>Rascunho gerado</h2>
+<pre>{{ draft.draft_text }}</pre>
+</section>
+{% if draft.status == 'rascunho' %}
+<section class="cartao">
+<h2>Revisar e aprovar</h2>
+<form method="post" action="{{ url_for('ai_draft_approve', did=draft.id) }}">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Texto final (edite à vontade)
+  <textarea name="edited_text" rows="12" required>{{ draft.final_text }}</textarea></label>
+  {% if draft.kind == 'triagem' %}<p class="mutado">Mantenha as linhas
+  <code>Categoria:</code>, <code>Prioridade:</code> e <code>Resumo:</code> —
+  são elas que viram a triagem.</p>{% endif %}
+  <label><input type="checkbox" name="confirm_review" value="1">
+  Revisei o rascunho e assumo o texto final como meu registro.</label>
+  <button class="primario" type="submit">Aprovar e aplicar</button>
+</form>
+<form method="post" action="{{ url_for('ai_draft_reject', did=draft.id) }}"
+      onsubmit="return confirm('Rejeitar este rascunho? Nada será aplicado.')">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Rejeitar rascunho</button>
+</form>
+</section>
+{% else %}
+<section class="cartao"><h2>Texto final aprovado/rejeitado</h2>
+<pre>{{ draft.final_text }}</pre></section>
+{% endif %}
+{% endblock %}

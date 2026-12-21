@@ -815,6 +815,115 @@ junto ao backup do banco.
 - Exclusão lógica não apaga o binário: o disco só libera espaço com
   purga manual no servidor.
 
+## Preços, POPs, BI e IA assistiva (Bloco 6, final)
+
+### Pesquisa de preços dentro do software (**Preços**, admin/financeiro)
+
+- **Histórico por produto** ligado ao estoque QR: cada observação
+  guarda preço, frete, fornecedor/representante, data, validade, URL
+  e origem (manual, **cotação de representante**, importação CSV ou
+  coleta de fonte cadastrada). O **preço da última compra** vem do
+  lote mais recente (com custo) e a média, de todos os lotes.
+- **Painel de oportunidades**: melhor preço observado fresco (últimos
+  `PRICE_OBSERVATION_MAX_AGE_DAYS`, padrão 90, sem validade vencida)
+  pelo menos `PRICE_OPPORTUNITY_THRESHOLD_PERCENT` (padrão 10%) abaixo
+  da última compra, com queda % vs última compra e vs média, economia
+  por unidade e o saldo/mínimo. Marque **Aproveitei** ou **Ignorar**
+  (sai do painel; reabrir volta para "nova").
+- **Alerta de estoque mínimo com melhor preço conhecido** também na
+  tela de Estoque e no BI.
+- **Importação CSV** (`;`): `produto;preco;fornecedor;data;url;frete;validade`
+  (produto pelo nome exato ou id; linhas erradas são listadas e não
+  entram).
+- **Coleta automática web — desligada por padrão e por fonte.** Cadastre
+  a fonte (produto, URL, regex opcional com grupo 1 = preço; sem regex
+  usa o primeiro "R$ …" da página). Só coleta se a fonte estiver
+  **ativa E com os termos confirmados** na tela (a clínica confirma que
+  os termos daquela fonte permitem consulta automática — respeite
+  robots/termos de cada site; na dúvida, não ative e registre manual).
+  Coleta manual em **Coletar agora** ou em lote pelo cron:
+  `docker compose exec app python app.py precos-coletar`
+  (timeout `PRICE_COLLECT_TIMEOUT`, padrão 10 s; erro fica registrado
+  na fonte; URL local/privada é recusada).
+
+### POPs/checklists embutidos (**POPs**, todos os perfis leem)
+
+- Biblioteca das **13 áreas** (implantodontia + 12) em `pops/`
+  (Markdown + `indice.json`, vai na imagem Docker; **sem .docx**).
+  Atualizar após revisão: `python3 scripts/importar_pops.py <pasta-fonte>`
+  (copia os `protocolos-*-pop.md` e indexa os nomes dos Word).
+- ⚠️ **Status visível em todas as telas: minuta aguardando validação e
+  assinatura do responsável técnico (RT)** — não é protocolo aprovado;
+  as marcações `[DECISÃO RT]` seguem em aberto.
+- Busca na biblioteca, leitura do texto completo por área, seções,
+  **modelos/formulários listados** (do texto e dos Word individuais) e
+  **checklists executáveis**: iniciar (com paciente/atendimento
+  opcionais), marcar itens com responsável e observação por item,
+  salvar, concluir (pendência exige justificativa) ou cancelar.
+  Concluir **com paciente** (só dentista/admin) registra a execução
+  como **evolução no prontuário** + auditoria; checklist de rotina sem
+  paciente pode ser concluído pela recepção.
+
+### BI e alertas acionáveis (**BI**)
+
+- Faltas/no-show 90 dias (taxa e lista), orçamentos parados no funil,
+  conversão do funil por etapa, ocupação da agenda 7/30 dias
+  (minutos ÷ 8h/dia útil/dentista — aproximação), recall devido.
+- Admin/financeiro veem também: glosas a vencer/vencidas, autorizações
+  vencendo, estoque mínimo com melhor preço, lotes vencendo
+  (`BI_EXPIRY_DAYS`), oportunidades de preço e **fluxo de caixa
+  30/60/90** (recebido no período, a receber de orçamentos aprovados
+  menos recebimentos vinculados, convênio pendente das guias).
+- Cada alerta tem **link de ação** (ficha, orçamento, guia, preços,
+  financeiro, CRM…). **Dentista vê só o seu** (atendimentos,
+  orçamentos e pacientes dele; sem financeiro/convênio/estoque);
+  recepção não acessa o BI.
+
+### IA assistiva com revisão humana (**IA assistiva**)
+
+- Três rascunhos: **evolução** a partir das notas digitadas pelo
+  dentista (tela IA ou prontuário), **resumo de conversa WhatsApp** e
+  **triagem sugerida** (botões na tela da conversa).
+- ⚠️ **Nunca autônomo**: nada é enviado ao paciente, diagnosticado ou
+  gravado sem um humano **revisar, editar e aprovar** marcando a
+  confirmação de revisão. Evolução aprovada vira evolução no
+  prontuário; triagem aprovada atualiza a demanda; resumo aprovado
+  fica só registrado. Rejeitar não aplica nada.
+- **Desligada sem chave**: sem `AI_API_URL`/`AI_API_KEY`/`AI_MODEL` no
+  `.env`, a tela avisa e usa um **modelo local simples** (template que
+  estrutura o que foi digitado / regras de intenção na triagem, sem
+  inventar conteúdo). Para ativar, configure um provedor
+  **OpenAI-compatível** (`AI_PROVIDER`, `AI_API_URL` base,
+  `AI_API_KEY` só no servidor, `AI_MODEL`, `AI_TIMEOUT`): o sistema
+  chama `POST {AI_API_URL}/chat/completions`. O conteúdo das notas/
+  conversa é enviado ao provedor — avalie LGPD/contrato antes de
+  ativar com dado real de paciente.
+- Uso auditado (gerar/aprovar/rejeitar, provedor/modelo/fallback) e a
+  **chave nunca é gravada** no banco, na auditoria nem na exportação.
+  Rascunho é do autor (admin vê todos); financeiro não acessa.
+
+A exportação (`/exportar`) ganhou `precos_fontes.csv`,
+`precos_observacoes.csv`, `pop_checklists.csv`,
+`pop_checklist_itens.csv` e `ia_rascunhos.csv` (sem chave de IA).
+
+### Limitações do Bloco 6
+
+- Coleta web é um extrator simples (regex/primeiro "R$"): site com
+  JavaScript, login, captcha ou preço por apresentação/quantidade
+  exige registro manual/CSV ou ajuste da regex — e sempre respeitando
+  os termos da fonte. Não compara marca/apresentação sozinho: confira
+  se o preço é do mesmo item antes de aproveitar.
+- POPs embutidos são as minutas atuais; checklist concluído registra
+  a execução, mas não substitui a validação/assinatura do RT nem o
+  treinamento da equipe. Modelos Word continuam fora do sistema
+  (só listados).
+- BI é operacional (sem contas a pagar, vencimento de parcelas nem
+  DRE): "a receber" é o total aberto de aprovados e a ocupação usa
+  capacidade aproximada de 8h/dia útil.
+- IA pode errar/inventar mesmo com prompt restritivo: a revisão humana
+  é a barreira — não aprove sem ler. Sem chave, o template local não
+  resume de verdade, só estrutura.
+
 ## Perfis
 
 - **admin**: tudo, inclusive usuários
@@ -823,15 +932,20 @@ junto ao backup do banco.
   estoque, cobranças Pix, assinaturas e convênios (elegibilidade,
   autorização, guias e lotes; não cadastra operadora/tabela, não
   baixa recebimento nem importa retorno; não vê financeiro,
-  conciliação, NFS-e, prontuário, odontograma nem anexos)
+  conciliação, NFS-e, prontuário, odontograma nem anexos); lê POPs,
+  executa checklist de rotina (com paciente só dentista/admin conclui)
+  e gera rascunho de IA de WhatsApp; não vê Preços nem BI
 - **dentista**: agenda, pacientes, prontuário/evolução,
   odontograma e anexos clínicos, orçamentos,
   funil do CRM só dos orçamentos vinculados a ele (não move etapa,
-  não vê campanha/lista de espera), baixa de estoque
+  não vê campanha/lista de espera), baixa de estoque, POPs/checklists
+  (conclui com paciente), BI só dos dados dele e IA assistiva
+  (rascunho de evolução/resumo/triagem com aprovação dele)
 - **financeiro**: financeiro, Pix, conciliação, NFS-e, assinaturas,
   convênios completo (operadoras/tabelas, baixa, glosas/recursos),
   estoque completo (produto/entrada), orçamentos (não vê prontuário,
-  odontograma, anexos nem CRM)
+  odontograma, anexos nem CRM), pesquisa de preços/oportunidades,
+  leitura de POPs e BI financeiro (não acessa IA assistiva)
 
 Dentistas são usuários com perfil `dentista` (criados em Usuários);
 são eles que aparecem na agenda.
@@ -845,8 +959,10 @@ são eles que aparecem na agenda.
   extensão opcional desligado (`whatsapp.py: llm_reply`)
 - Sem prescrição/atestado (odontograma visual e anexos de
   imagem/raio-X entraram no Bloco 5)
-- Sem pesquisa automática de preços/compras, contas a pagar,
-  parcelas/inadimplência, relatórios além do dashboard
+- Pesquisa de preços é por observação/fonte cadastrada (coleta web
+  desligada por padrão, sem comparador automático de marca/
+  apresentação); sem contas a pagar, parcelas/inadimplência nem DRE
+  (BI é operacional)
 - Pix manual não tem confirmação automática do banco; provedores
   Pix/NFS-e/assinatura usam contrato HTTP genérico documentado —
   provedor real com formato próprio exige adaptador

@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 {% block content %}
 <h1>Estoque</h1>
+{% if user.role in ['admin','financeiro'] %}<p><a class="botao" href="{{ url_for('prices_home') }}">🎯 Pesquisa de preços / oportunidades</a></p>{% endif %}
 
 <section class="cartao">
   <h2>Baixa por QR / código do lote</h2>
@@ -27,7 +28,10 @@
   {% for p in products %}
   <tr><td>{{ p.name }}</td><td>{{ p.category }}</td><td>{{ p.location }}</td>
   <td><strong>{{ p.balance }}</strong> {{ p.unit }}(s)</td><td>{{ p.min_stock }}</td>
-  <td>{% if p.balance <= p.min_stock %}<span class="status faltou">⚠️ abaixo do mínimo</span>{% endif %}</td></tr>
+  <td>{% if p.balance <= p.min_stock %}<span class="status faltou">⚠️ abaixo do mínimo</span>
+  {% if best_prices.get(p.id) %}<br><span class="mutado">melhor preço conhecido:
+  <strong>{{ fmt_money(best_prices[p.id].total_cents) }}</strong>
+  ({{ best_prices[p.id].supplier_name or best_prices[p.id].kind_label }})</span>{% endif %}{% endif %}</td></tr>
   {% endfor %}</table>
   {% else %}<p>Nenhum produto cadastrado.</p>{% endif %}
 </section>

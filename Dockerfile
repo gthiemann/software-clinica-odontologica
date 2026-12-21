@@ -9,6 +9,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py whatsapp.py ./
 COPY templates ./templates
 COPY static ./static
+# Bloco 6: biblioteca de POPs embutida (minutas .md + indice.json;
+# atualizar com scripts/importar_pops.py, sem .docx na imagem).
+COPY pops ./pops
+COPY scripts/importar_pops.py ./scripts/importar_pops.py
 
 RUN useradd --system --no-create-home clinica
 # Anexos do prontuário (Bloco 5): no Compose esta pasta é o volume

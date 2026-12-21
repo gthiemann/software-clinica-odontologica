@@ -24,6 +24,10 @@
     {% if user.role in ['admin','financeiro','recepcao'] %}<a href="{{ url_for('insurance_operators') }}">Convênios{% if insurance_alerts %} ({{ insurance_alerts }}){% endif %}</a>{% endif %}
     <a href="{{ url_for('signatures') }}">Assinaturas</a>
     <a href="{{ url_for('stock') }}">Estoque</a>
+    {% if user.role in ['admin','financeiro'] %}<a href="{{ url_for('prices_home') }}">Preços</a>{% endif %}
+    <a href="{{ url_for('pops_home') }}">POPs</a>
+    {% if user.role in ['admin','financeiro','dentista'] %}<a href="{{ url_for('bi_home') }}">BI</a>{% endif %}
+    {% if user.role in ['admin','dentista','recepcao'] %}<a href="{{ url_for('ai_home') }}">IA assistiva</a>{% endif %}
     {% if user.role == 'admin' %}<a href="{{ url_for('users') }}">Usuários</a>
     <a href="{{ url_for('audit_page') }}">Auditoria</a>
     <a href="{{ url_for('export_data') }}">Exportar dados</a>{% endif %}

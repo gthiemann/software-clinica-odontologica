@@ -1,0 +1,402 @@
+{
+  "status": "minuta aguardando validação do responsável técnico (RT)",
+  "areas": {
+    "implantodontia": {
+      "rotulo": "Implantodontia",
+      "arquivo": "implantodontia.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao-inicial.docx",
+        "02-pop-planejamento-e-consentimento.docx",
+        "03-pop-pre-operatorio.docx",
+        "04-pop-cirurgico.docx",
+        "05-pop-complicacoes.docx",
+        "06-pop-protetico.docx",
+        "07-pop-acompanhamento-e-manutencao.docx",
+        "08-checklists.docx",
+        "09-modelo-ficha-avaliacao-de-risco.docx",
+        "10-modelo-registro-cirurgico.docx",
+        "11-modelo-termo-de-consentimento.docx",
+        "12-modelo-orientacoes-pos-operatorias.docx",
+        "13-referencias.docx"
+      ],
+      "modelos_word": [
+        "09-modelo-ficha-avaliacao-de-risco.docx",
+        "10-modelo-registro-cirurgico.docx",
+        "11-modelo-termo-de-consentimento.docx",
+        "12-modelo-orientacoes-pos-operatorias.docx"
+      ],
+      "checklists_word": [
+        "08-checklists.docx"
+      ]
+    },
+    "dentistica": {
+      "rotulo": "Dentística / clínica geral",
+      "arquivo": "dentistica.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao-risco.docx",
+        "02-pop-planejamento-e-consentimento.docx",
+        "03-pop-prevencao-fluor-selantes.docx",
+        "04-pop-restauracoes-diretas.docx",
+        "05-pop-restauracoes-indiretas-onlay.docx",
+        "06-pop-clareamento.docx",
+        "07-pop-dor-urgencia-protecao-pulpar.docx",
+        "08-pop-complicacoes.docx",
+        "09-pop-acompanhamento-manutencao.docx",
+        "10-checklists.docx",
+        "11-modelo-ficha-avaliacao-risco.docx",
+        "12-modelo-registro-procedimento-restaurador.docx",
+        "13-modelo-termo-consentimento-restauracao.docx",
+        "14-modelo-termo-consentimento-clareamento.docx",
+        "15-modelo-orientacoes-pos-operatorias.docx",
+        "16-referencias.docx"
+      ],
+      "modelos_word": [
+        "11-modelo-ficha-avaliacao-risco.docx",
+        "12-modelo-registro-procedimento-restaurador.docx",
+        "13-modelo-termo-consentimento-restauracao.docx",
+        "14-modelo-termo-consentimento-clareamento.docx",
+        "15-modelo-orientacoes-pos-operatorias.docx"
+      ],
+      "checklists_word": [
+        "10-checklists.docx"
+      ]
+    },
+    "endodontia": {
+      "rotulo": "Endodontia",
+      "arquivo": "endodontia.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao-e-diagnostico.docx",
+        "02-pop-planejamento-e-consentimento.docx",
+        "03-pop-execucao.docx",
+        "04-pop-urgencias.docx",
+        "05-pop-complicacoes.docx",
+        "06-pop-acompanhamento-e-retratamento.docx",
+        "07-checklists.docx",
+        "08-modelo-ficha-avaliacao-diagnostico.docx",
+        "09-modelo-registro-procedimento.docx",
+        "10-modelo-termo-de-consentimento.docx",
+        "11-modelo-orientacoes-pos-operatorias.docx",
+        "12-referencias.docx"
+      ],
+      "modelos_word": [
+        "08-modelo-ficha-avaliacao-diagnostico.docx",
+        "09-modelo-registro-procedimento.docx",
+        "10-modelo-termo-de-consentimento.docx",
+        "11-modelo-orientacoes-pos-operatorias.docx"
+      ],
+      "checklists_word": [
+        "07-checklists.docx"
+      ]
+    },
+    "periodontia": {
+      "rotulo": "Periodontia",
+      "arquivo": "periodontia.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao-diagnostico-e-prognostico.docx",
+        "02-pop-planejamento-e-consentimento.docx",
+        "03-pop-terapia-nao-cirurgica-e-reavaliacao.docx",
+        "04-pop-terapia-cirurgica.docx",
+        "05-pop-urgencias-abscesso-e-doencas-necrosantes.docx",
+        "06-pop-complicacoes.docx",
+        "07-pop-acompanhamento-e-terapia-de-suporte.docx",
+        "08-checklists.docx",
+        "09-modelo-periograma.docx",
+        "10-modelo-ficha-risco-e-classificacao.docx",
+        "11-modelo-registro-de-procedimento.docx",
+        "12-modelo-termo-de-consentimento.docx",
+        "13-modelo-orientacoes-pos-procedimento-e-higiene.docx",
+        "14-decisoes-rt-e-referencias.docx"
+      ],
+      "modelos_word": [
+        "09-modelo-periograma.docx",
+        "10-modelo-ficha-risco-e-classificacao.docx",
+        "11-modelo-registro-de-procedimento.docx",
+        "12-modelo-termo-de-consentimento.docx",
+        "13-modelo-orientacoes-pos-procedimento-e-higiene.docx"
+      ],
+      "checklists_word": [
+        "08-checklists.docx"
+      ]
+    },
+    "protese": {
+      "rotulo": "Prótese",
+      "arquivo": "protese.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao-protetica.docx",
+        "02-pop-planejamento-consentimento-laboratorio.docx",
+        "03-pop-protese-fixa.docx",
+        "04-pop-protese-removivel-e-total.docx",
+        "05-pop-protese-sobre-implante.docx",
+        "06-pop-complicacoes.docx",
+        "07-pop-acompanhamento-e-manutencao.docx",
+        "08-checklists.docx",
+        "09-modelo-ficha-avaliacao-protetica.docx",
+        "10-modelo-ordem-servico-laboratorio.docx",
+        "11-modelo-registro-instalacao.docx",
+        "12-modelo-termo-de-consentimento.docx",
+        "13-modelo-orientacoes-protese-fixa.docx",
+        "14-modelo-orientacoes-protese-removivel.docx",
+        "15-referencias.docx"
+      ],
+      "modelos_word": [
+        "09-modelo-ficha-avaliacao-protetica.docx",
+        "10-modelo-ordem-servico-laboratorio.docx",
+        "11-modelo-registro-instalacao.docx",
+        "12-modelo-termo-de-consentimento.docx",
+        "13-modelo-orientacoes-protese-fixa.docx",
+        "14-modelo-orientacoes-protese-removivel.docx"
+      ],
+      "checklists_word": [
+        "08-checklists.docx"
+      ]
+    },
+    "ortodontia": {
+      "rotulo": "Ortodontia",
+      "arquivo": "ortodontia.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao-e-documentacao.docx",
+        "02-pop-planejamento-e-consentimento.docx",
+        "03-pop-preparo-e-instalacao.docx",
+        "04-pop-ativacoes-e-conducao.docx",
+        "05-pop-complicacoes-e-urgencias.docx",
+        "06-pop-finalizacao-contencao-e-acompanhamento.docx",
+        "07-checklists.docx",
+        "08-modelo-ficha-avaliacao-ortodontica.docx",
+        "09-modelo-plano-de-tratamento.docx",
+        "10-modelo-registro-de-ativacoes-e-evolucao.docx",
+        "11-modelo-termo-de-consentimento.docx",
+        "12-modelo-orientacoes-ao-paciente.docx",
+        "13-referencias.docx"
+      ],
+      "modelos_word": [
+        "08-modelo-ficha-avaliacao-ortodontica.docx",
+        "09-modelo-plano-de-tratamento.docx",
+        "10-modelo-registro-de-ativacoes-e-evolucao.docx",
+        "11-modelo-termo-de-consentimento.docx",
+        "12-modelo-orientacoes-ao-paciente.docx"
+      ],
+      "checklists_word": [
+        "07-checklists.docx"
+      ]
+    },
+    "odontopediatria": {
+      "rotulo": "Odontopediatria",
+      "arquivo": "odontopediatria.md",
+      "documentos_word": [
+        "00-governanca-protecao-e-uso.docx",
+        "01-pop-avaliacao-inicial.docx",
+        "02-pop-planejamento-consentimento-e-manejo.docx",
+        "03-pop-execucao-prevencao-restauracao-pulpar.docx",
+        "04-pop-urgencia-dor-infeccao-e-trauma.docx",
+        "05-pop-complicacoes.docx",
+        "06-pop-acompanhamento-e-transicao.docx",
+        "07-checklists.docx",
+        "08-modelo-ficha-avaliacao-infantil.docx",
+        "09-modelo-risco-carie-e-dieta.docx",
+        "10-modelo-comportamento-e-procedimento.docx",
+        "11-modelo-termo-consentimento-responsavel.docx",
+        "12-modelo-orientacoes-pais-responsaveis.docx",
+        "13-referencias.docx"
+      ],
+      "modelos_word": [
+        "08-modelo-ficha-avaliacao-infantil.docx",
+        "09-modelo-risco-carie-e-dieta.docx",
+        "10-modelo-comportamento-e-procedimento.docx",
+        "11-modelo-termo-consentimento-responsavel.docx",
+        "12-modelo-orientacoes-pais-responsaveis.docx"
+      ],
+      "checklists_word": [
+        "07-checklists.docx"
+      ]
+    },
+    "cirurgia-oral": {
+      "rotulo": "Cirurgia oral menor",
+      "arquivo": "cirurgia-oral.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao-inicial.docx",
+        "02-pop-planejamento-e-consentimento.docx",
+        "03-pop-pre-operatorio.docx",
+        "04-pop-execucao-cirurgica.docx",
+        "05-pop-complicacoes.docx",
+        "06-pop-acompanhamento.docx",
+        "07-checklists.docx",
+        "08-modelo-ficha-avaliacao-cirurgica.docx",
+        "09-modelo-registro-cirurgico.docx",
+        "10-modelo-requisicao-anatomopatologico.docx",
+        "11-modelo-termo-de-consentimento.docx",
+        "12-modelo-orientacoes-pos-operatorias.docx",
+        "13-referencias.docx"
+      ],
+      "modelos_word": [
+        "08-modelo-ficha-avaliacao-cirurgica.docx",
+        "09-modelo-registro-cirurgico.docx",
+        "10-modelo-requisicao-anatomopatologico.docx",
+        "11-modelo-termo-de-consentimento.docx",
+        "12-modelo-orientacoes-pos-operatorias.docx"
+      ],
+      "checklists_word": [
+        "07-checklists.docx"
+      ]
+    },
+    "estomatologia": {
+      "rotulo": "Estomatologia / câncer bucal",
+      "arquivo": "estomatologia.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao.docx",
+        "02-pop-planejamento-e-consentimento.docx",
+        "03-pop-execucao-biopsia.docx",
+        "04-pop-manejo-lesoes-benignas-e-sistemicas.docx",
+        "05-pop-complicacoes-e-escalonamento.docx",
+        "06-pop-acompanhamento-e-prevencao.docx",
+        "07-checklists.docx",
+        "08-modelo-ficha-exame-mucosa-lesao.docx",
+        "09-modelo-ficha-fatores-risco.docx",
+        "10-modelo-requisicao-anatomopatologico.docx",
+        "11-modelo-termo-consentimento-biopsia-foto.docx",
+        "12-modelo-orientacoes-paciente.docx",
+        "13-modelo-carta-encaminhamento.docx",
+        "14-referencias.docx"
+      ],
+      "modelos_word": [
+        "08-modelo-ficha-exame-mucosa-lesao.docx",
+        "09-modelo-ficha-fatores-risco.docx",
+        "10-modelo-requisicao-anatomopatologico.docx",
+        "11-modelo-termo-consentimento-biopsia-foto.docx",
+        "12-modelo-orientacoes-paciente.docx",
+        "13-modelo-carta-encaminhamento.docx"
+      ],
+      "checklists_word": [
+        "07-checklists.docx"
+      ]
+    },
+    "dtm": {
+      "rotulo": "DTM / dor orofacial",
+      "arquivo": "dtm.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao-inicial.docx",
+        "02-pop-planejamento-e-consentimento.docx",
+        "03-pop-execucao-conservadora.docx",
+        "04-pop-complicacoes-e-escalonamento.docx",
+        "05-pop-acompanhamento-e-manutencao.docx",
+        "06-checklists.docx",
+        "07-modelo-ficha-avaliacao-dtm.docx",
+        "08-modelo-questionario-sintomas-eixo-ii.docx",
+        "09-modelo-diario-dor-bruxismo.docx",
+        "10-modelo-registro-placa-ajustes.docx",
+        "11-modelo-termo-de-consentimento.docx",
+        "12-modelo-orientacoes-autocuidado.docx",
+        "13-referencias.docx"
+      ],
+      "modelos_word": [
+        "07-modelo-ficha-avaliacao-dtm.docx",
+        "08-modelo-questionario-sintomas-eixo-ii.docx",
+        "09-modelo-diario-dor-bruxismo.docx",
+        "10-modelo-registro-placa-ajustes.docx",
+        "11-modelo-termo-de-consentimento.docx",
+        "12-modelo-orientacoes-autocuidado.docx"
+      ],
+      "checklists_word": [
+        "06-checklists.docx"
+      ]
+    },
+    "radiologia": {
+      "rotulo": "Radiologia",
+      "arquivo": "radiologia.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao-e-indicacao.docx",
+        "02-pop-planejamento-e-consentimento.docx",
+        "03-pop-execucao-protecao-e-qualidade.docx",
+        "04-pop-complicacoes-e-intercorrencias.docx",
+        "05-pop-acompanhamento-e-auditoria.docx",
+        "06-checklists.docx",
+        "07-modelo-solicitacao-de-exame.docx",
+        "08-modelo-registro-de-exposicao-e-repeticao.docx",
+        "09-modelo-laudo-e-interpretacao.docx",
+        "10-modelo-termo-e-informacao-ao-paciente.docx",
+        "11-modelo-ficha-controle-qualidade-e-manutencao.docx",
+        "12-referencias.docx"
+      ],
+      "modelos_word": [
+        "07-modelo-solicitacao-de-exame.docx",
+        "08-modelo-registro-de-exposicao-e-repeticao.docx",
+        "09-modelo-laudo-e-interpretacao.docx",
+        "10-modelo-termo-e-informacao-ao-paciente.docx",
+        "11-modelo-ficha-controle-qualidade-e-manutencao.docx"
+      ],
+      "checklists_word": [
+        "06-checklists.docx"
+      ]
+    },
+    "biosseguranca": {
+      "rotulo": "Biossegurança / esterilização / resíduos",
+      "arquivo": "biosseguranca.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao-de-risco.docx",
+        "02-pop-planejamento.docx",
+        "03-pop-execucao-rotina-clinica.docx",
+        "04-pop-processamento-e-esterilizacao.docx",
+        "05-pop-gestao-de-residuos-pgrss.docx",
+        "06-pop-complicacoes-e-intercorrencias.docx",
+        "07-pop-acompanhamento-e-monitoramento.docx",
+        "08-checklists.docx",
+        "09-modelo-registro-ciclo-autoclave.docx",
+        "10-modelo-registro-manutencao.docx",
+        "11-modelo-ficha-acidente-exposicao.docx",
+        "12-modelo-ficha-treinamento-equipe.docx",
+        "13-modelo-segregacao-residuos-pgrss.docx",
+        "14-referencias.docx"
+      ],
+      "modelos_word": [
+        "09-modelo-registro-ciclo-autoclave.docx",
+        "10-modelo-registro-manutencao.docx",
+        "11-modelo-ficha-acidente-exposicao.docx",
+        "12-modelo-ficha-treinamento-equipe.docx",
+        "13-modelo-segregacao-residuos-pgrss.docx"
+      ],
+      "checklists_word": [
+        "08-checklists.docx"
+      ]
+    },
+    "urgencias": {
+      "rotulo": "Urgências / emergências",
+      "arquivo": "urgencias.md",
+      "documentos_word": [
+        "00-governanca-e-uso.docx",
+        "01-pop-avaliacao-e-triagem.docx",
+        "02-pop-planejamento-e-preparo.docx",
+        "03-pop-execucao-odontologica.docx",
+        "04-pop-emergencia-medica.docx",
+        "05-pop-complicacoes-e-registro.docx",
+        "06-pop-acompanhamento.docx",
+        "07-checklists.docx",
+        "08-modelo-ficha-triagem-urgencia.docx",
+        "09-modelo-registro-emergencia-medica.docx",
+        "10-modelo-ficha-trauma-dentario.docx",
+        "11-modelo-termo-consentimento-e-recusa.docx",
+        "12-modelo-orientacoes-pos-urgencia.docx",
+        "13-referencias.docx"
+      ],
+      "modelos_word": [
+        "08-modelo-ficha-triagem-urgencia.docx",
+        "09-modelo-registro-emergencia-medica.docx",
+        "10-modelo-ficha-trauma-dentario.docx",
+        "11-modelo-termo-consentimento-e-recusa.docx",
+        "12-modelo-orientacoes-pos-urgencia.docx"
+      ],
+      "checklists_word": [
+        "07-checklists.docx"
+      ]
+    }
+  }
+}

@@ -1,0 +1,131 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>BI e alertas acionáveis</h1>
+<p class="mutado">{% if bi.is_dentist %}Visão do dentista: só os seus
+atendimentos, orçamentos e pacientes. Sem financeiro/convênio/estoque.
+{% else %}Visão {{ 'administrativa' if user.role == 'admin' else 'financeira' }}.
+Cada alerta tem o link da ação.{% endif %}</p>
+
+<div class="linha">
+<section class="cartao">
+<h2>Faltas / no-show (90 dias)</h2>
+<p><strong>{{ bi.no_show_total }}</strong> falta(s) em
+{{ bi.no_show_total + bi.attended_total }} atendimento(s) concluído(s)
+— taxa de <strong>{{ bi.no_show_rate }}%</strong>.</p>
+{% if bi.no_shows %}<table><tr><th>Quando</th><th>Paciente</th><th>Procedimento</th><th>Ação</th></tr>
+{% for a in bi.no_shows %}<tr><td>{{ a.starts_at.strftime('%d/%m/%Y %H:%M') }}</td>
+<td>{{ a.patient.name }}</td><td>{{ a.procedure }}</td>
+<td><a href="{{ url_for('patient_detail', pid=a.patient_id) }}">ficha</a> ·
+<a href="{{ url_for('agenda') }}">agenda</a></td></tr>{% endfor %}</table>{% endif %}
+</section>
+
+<section class="cartao">
+<h2>Orçamentos parados no funil ({{ bi.stale_total }})</h2>
+<p class="mutado">Abertos sem mudar de etapa há mais de {{ bi.stale_days }} dia(s).</p>
+{% if bi.stale_budgets %}<table><tr><th>#</th><th>Paciente</th><th>Valor</th><th>Ação</th></tr>
+{% for b in bi.stale_budgets %}<tr><td>{{ b.id }}</td><td>{{ b.patient.name }}</td>
+<td>{{ fmt_money(b.total_cents) }}</td>
+<td><a href="{{ url_for('budget_detail', bid=b.id) }}">abrir orçamento</a>
+{% if user.role == 'admin' %} · <a href="{{ url_for('crm_home') }}">CRM</a>{% endif %}</td></tr>{% endfor %}</table>
+{% else %}<p>Nenhum orçamento parado.</p>{% endif %}
+<h3>Conversão do funil</h3>
+<p>{{ bi.conversion.converted }}/{{ bi.conversion.total }} orçamento(s)
+aprovado(s)/concluído(s) — <strong>{{ bi.conversion.rate }}%</strong>
+({{ fmt_money(bi.conversion.value_converted) }} de
+{{ fmt_money(bi.conversion.value_total) }}).</p>
+<table><tr><th>Etapa</th><th>Orçamentos</th></tr>
+{% for stage, label in bi.funnel_labels.items() %}
+<tr><td>{{ label }}</td><td>{{ bi.funnel_counts.get(stage, 0) }}</td></tr>{% endfor %}</table>
+</section>
+</div>
+
+<section class="cartao">
+<h2>Ocupação da agenda</h2>
+<p class="mutado">Minutos agendados ÷ capacidade aproximada
+(8h por dia útil × {{ bi.dentist_count }} dentista(s)).</p>
+<table><tr><th>Período</th><th>Consultas</th><th>Minutos</th><th>Ocupação</th><th>Ação</th></tr>
+{% for o in bi.occupancy %}<tr><td>próximos {{ o.days }} dias</td>
+<td>{{ o.appointments }}</td><td>{{ o.booked_min }}/{{ o.capacity_min }}</td>
+<td><strong>{{ o.percent }}%</strong></td>
+<td><a href="{{ url_for('agenda') }}">agenda</a></td></tr>{% endfor %}</table>
+</section>
+
+{% if bi.can_finance %}
+<div class="linha">
+<section class="cartao">
+<h2>Glosas a vencer/vencidas ({{ bi.glosas_total }})</h2>
+<p class="mutado">Prazo de recurso até {{ bi.alert_days }} dia(s) ou vencido.</p>
+{% if bi.glosas %}<table><tr><th>Guia</th><th>Valor</th><th>Prazo</th><th>Ação</th></tr>
+{% for g in bi.glosas %}<tr><td>{{ g.guide.guide_number }}</td>
+<td>{{ fmt_money(g.amount_cents) }}</td>
+<td>{{ g.appeal_deadline.strftime('%d/%m/%Y') }}{% if g.appeal_overdue %} <span class="status faltou">vencido</span>{% endif %}</td>
+<td><a href="{{ url_for('insurance_guide_detail', gid=g.guide_id) }}">abrir guia/recurso</a></td></tr>{% endfor %}</table>
+{% else %}<p>Nenhuma glosa no prazo crítico.</p>{% endif %}
+<h3>Autorizações vencendo/vencidas ({{ bi.authorizations_total }})</h3>
+{% if bi.authorizations %}<table><tr><th>Paciente</th><th>Procedimento</th><th>Validade</th><th>Ação</th></tr>
+{% for a in bi.authorizations %}<tr><td>{{ a.patient.name }}</td><td>{{ a.description or a.tuss_code }}</td>
+<td>{{ a.valid_until.strftime('%d/%m/%Y') }}</td>
+<td><a href="{{ url_for('insurance_authorizations') }}">autorizações</a></td></tr>{% endfor %}</table>
+{% else %}<p>Nenhuma autorização vencendo.</p>{% endif %}
+</section>
+
+<section class="cartao">
+<h2>Fluxo de caixa 30/60/90</h2>
+<table><tr><th>Janela</th><th>Recebido no período</th><th>A receber (aprovado)</th>
+<th>Convênio pendente</th><th>Ação</th></tr>
+{% for c in bi.cashflow %}<tr><td>{{ c.days }} dias</td>
+<td><strong>{{ fmt_money(c.received_cents) }}</strong></td>
+<td>{{ fmt_money(c.receivable_cents) }}</td>
+<td>{{ fmt_money(c.insurance_pending_cents) }}</td>
+<td><a href="{{ url_for('finance') }}">financeiro</a></td></tr>{% endfor %}</table>
+<p class="mutado">“A receber” = orçamentos aprovados/concluídos menos
+recebimentos vinculados (sem vencimento/parcela cadastrado, é o total
+aberto). “Convênio pendente” = {{ bi.guides_pending_total }} guia(s)
+pronta/enviada/parcial/glosada menos o já recebido.</p>
+</section>
+</div>
+
+<div class="linha">
+<section class="cartao">
+<h2>Estoque mínimo e validade</h2>
+{% if bi.low_stock %}<table><tr><th>Produto</th><th>Saldo/mínimo</th>
+<th>Melhor preço conhecido</th><th>Ação</th></tr>
+{% for row in bi.low_stock %}<tr><td>{{ row.product.name }}</td>
+<td>{{ row.product.balance }}/{{ row.product.min_stock }}</td>
+<td>{% if row.best %}{{ fmt_money(row.best.total_cents) }}
+<span class="mutado">{{ row.best.supplier_name or row.best.kind_label }}</span>{% else %}—{% endif %}</td>
+<td><a href="{{ url_for('prices_home') }}">preços</a> · <a href="{{ url_for('stock') }}">estoque</a></td></tr>{% endfor %}</table>
+{% else %}<p>Nenhum produto no mínimo.</p>{% endif %}
+<h3>Lotes vencendo em {{ bi.expiry_days }} dias ({{ bi.expiring_total }})</h3>
+{% if bi.expiring_lots %}<table><tr><th>Produto</th><th>Lote</th><th>Validade</th><th>Saldo</th><th>Ação</th></tr>
+{% for l in bi.expiring_lots %}<tr><td>{{ l.product.name }}</td><td><code>{{ l.code }}</code></td>
+<td>{{ l.expiry.strftime('%d/%m/%Y') }}{% if l.expiry < today %} <span class="status faltou">vencido</span>{% endif %}</td>
+<td>{{ l.qty_balance }}</td><td><a href="{{ url_for('stock') }}">estoque</a></td></tr>{% endfor %}</table>
+{% else %}<p>Nenhum lote vencendo.</p>{% endif %}
+</section>
+
+<section class="cartao">
+<h2>Oportunidades de preço</h2>
+{% if bi.price_opportunities %}<table><tr><th>Produto</th><th>Melhor preço</th><th>Queda</th><th>Ação</th></tr>
+{% for o in bi.price_opportunities %}<tr><td>{{ o.product.name }}</td>
+<td>{{ fmt_money(o.best.total_cents) }}</td><td>-{{ o.drop_last_percent }}%</td>
+<td><a href="{{ url_for('prices_home') }}">ver/aproveitar</a></td></tr>{% endfor %}</table>
+{% else %}<p>Nenhuma oportunidade acima do limiar.
+<a href="{{ url_for('prices_home') }}">Pesquisa de preços</a></p>{% endif %}
+</section>
+</div>
+{% endif %}
+
+{% if bi.recall_due is defined %}
+<section class="cartao">
+<h2>Recall devido ({{ bi.recall_total }})</h2>
+<p class="mutado">Última visita além do prazo de recall e sem consulta
+futura. Contato só com consentimento, pelo CRM.</p>
+{% if bi.recall_due %}<table><tr><th>Paciente</th><th>Detalhe</th><th>Ação</th></tr>
+{% for patient, detail in bi.recall_due %}<tr><td>{{ patient.name }}</td><td>{{ detail }}</td>
+<td><a href="{{ url_for('patient_detail', pid=patient.id) }}">ficha</a>
+{% if user.role == 'admin' %} · <a href="{{ url_for('crm_home') }}">campanha no CRM</a>{% endif %}</td></tr>{% endfor %}</table>
+{% else %}<p>Ninguém em recall devido.</p>{% endif %}
+</section>
+{% endif %}
+{% endblock %}
