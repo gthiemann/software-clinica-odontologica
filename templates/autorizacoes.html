@@ -1,0 +1,91 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Convênios — elegibilidade e autorizações</h1>
+<p><a class="botao" href="{{ url_for('insurance_operators') }}">Operadoras</a>
+<a class="botao" href="{{ url_for('insurance_guides') }}">Guias</a>
+<a class="botao" href="{{ url_for('insurance_batches') }}">Lotes</a>
+<a class="botao" href="{{ url_for('insurance_glosas') }}">Glosas</a></p>
+{% if not api_configured %}<div class="alerta erro">Sem API de convênio (<code>INSURANCE_API_URL/TOKEN</code>): verifique/solicite no portal ou telefone da operadora e registre o resultado aqui (manual registrado).</div>{% endif %}
+{% if auth_alerts %}<div class="alerta erro"><strong>Autorizações vencendo/vencidas ({{ alert_days }} dias):</strong>
+{% for a in auth_alerts %}<br>{{ a.patient.name }} — {{ a.operator.name }}, guia/senha {{ a.guide_number or '—' }}, validade {{ a.valid_until.strftime('%d/%m/%Y') }}.{% endfor %}</div>{% endif %}
+
+<section class="cartao">
+  <h2>Verificar elegibilidade</h2>
+  <form method="post" action="{{ url_for('insurance_eligibility_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Operadora <select name="operator_id" required><option value="">— selecione —</option>
+        {% for o in operators %}<option value="{{ o.id }}">{{ o.name }}</option>{% endfor %}</select></label>
+      <label>Paciente <select name="patient_id" required><option value="">— selecione —</option>
+        {% for p in patients %}<option value="{{ p.id }}">{{ p.name }}{% if p.insurer_card %} ({{ p.insurer_card }}){% endif %}</option>{% endfor %}</select></label>
+      <label>Resultado (manual)
+        <select name="result">{% for r in results %}<option value="{{ r }}">{{ r }}</option>{% endfor %}</select></label>
+      <label>Protocolo <input name="protocol"></label>
+    </div>
+    <label>Detalhes <input name="details" placeholder="Plano, carências informadas, validade da carteirinha…"></label>
+    <label><input type="checkbox" name="use_api" value="1" style="width:auto"> Consultar pela API configurada (se houver)</label>
+    <button class="primario" type="submit">Registrar verificação</button>
+  </form>
+  {% if checks %}
+  <table><tr><th>Quando</th><th>Paciente</th><th>Operadora</th><th>Resultado</th><th>Protocolo</th><th>Origem</th></tr>
+  {% for c in checks %}<tr><td>{{ c.checked_at|localtime }}</td><td>{{ c.patient.name }}</td><td>{{ c.operator.name }}</td>
+  <td><span class="status {{ 'aprovado' if c.result=='elegivel' else 'recusado' }}">{{ c.result }}</span></td>
+  <td>{{ c.protocol }}</td><td>{{ c.source }}{% if c.details %}<br><span class="mutado">{{ c.details }}</span>{% endif %}</td></tr>{% endfor %}
+  </table>{% endif %}
+</section>
+
+<section class="cartao">
+  <h2>Nova solicitação de autorização</h2>
+  <form method="post" action="{{ url_for('insurance_authorization_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Operadora <select name="operator_id" required><option value="">— selecione —</option>
+        {% for o in operators %}<option value="{{ o.id }}">{{ o.name }}</option>{% endfor %}</select></label>
+      <label>Paciente <select name="patient_id" required><option value="">— selecione —</option>
+        {% for p in patients %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}</select></label>
+      <label>Orçamento (opcional) <select name="budget_id"><option value="">— sem orçamento —</option>
+        {% for b in budgets %}<option value="{{ b.id }}">#{{ b.id }} {{ b.patient.name }} — {{ fmt_money(b.total_cents) }}</option>{% endfor %}</select></label>
+    </div>
+    <div class="linha">
+      <label>Código TUSS <input name="tuss_code" placeholder="Ex.: 85100196"></label>
+      <label>Procedimento <input name="description"></label>
+      <label>Quantidade <input name="qty" type="number" value="1" min="1"></label>
+      <label>Status
+        <select name="status">{% for s in statuses %}<option value="{{ s }}">{{ s }}</option>{% endfor %}</select></label>
+    </div>
+    <div class="linha">
+      <label>Nº guia/senha da operadora <input name="guide_number"></label>
+      <label>Protocolo <input name="protocol"></label>
+      <label>Solicitada em <input name="requested_at" type="date" value="{{ today.isoformat() }}"></label>
+      <label>Validade <input name="valid_until" type="date"></label>
+    </div>
+    <label>Observações <input name="notes" placeholder="Documentos enviados, justificativa…"></label>
+    <label><input type="checkbox" name="use_api" value="1" style="width:auto"> Solicitar pela API configurada (se houver)</label>
+    <button class="primario" type="submit">Registrar solicitação</button>
+  </form>
+</section>
+
+<section class="cartao">
+{% if auths %}
+<table><tr><th>Paciente / operadora</th><th>Procedimento</th><th>Status</th><th>Guia/senha · validade</th><th>Atualizar retorno manual</th></tr>
+{% for a in auths %}
+<tr><td>{{ a.patient.name }}<br><span class="mutado">{{ a.operator.name }} · {{ a.source }}{% if a.protocol %} · protocolo {{ a.protocol }}{% endif %}</span></td>
+<td>{{ a.tuss_code }} {{ a.description }} ×{{ a.qty }}
+{% if a.error_message %}<br><span class="mutado">{{ a.error_message }}</span>{% endif %}</td>
+<td><span class="status {{ 'aprovado' if a.display_status=='autorizada' else 'recusado' if a.display_status in ['negada','vencida','cancelada','erro'] else '' }}">{{ a.display_status }}</span></td>
+<td>{{ a.guide_number or '—' }}{% if a.valid_until %}<br>até {{ a.valid_until.strftime('%d/%m/%Y') }}{% endif %}</td>
+<td>
+  <form class="inline" method="post" action="{{ url_for('insurance_authorization_update', aid=a.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <select name="status">{% for s in statuses %}<option value="{{ s }}" {% if s==a.status %}selected{% endif %}>{{ s }}</option>{% endfor %}</select>
+    <input name="guide_number" placeholder="nº guia/senha" size="12" value="{{ a.guide_number }}">
+    <input name="valid_until" type="date" value="{{ a.valid_until.isoformat() if a.valid_until else '' }}">
+    <button type="submit">Salvar</button>
+  </form>
+  {% if a.provider_id %}<form class="inline" method="post" action="{{ url_for('insurance_authorization_query', aid=a.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">Consultar API</button></form>{% endif %}
+</td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhuma autorização registrada ainda.</p>{% endif %}
+</section>
+{% endblock %}

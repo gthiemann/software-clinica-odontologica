@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Convênios — glosas e recursos</h1>
+<p><a class="botao" href="{{ url_for('insurance_operators') }}">Operadoras</a>
+<a class="botao" href="{{ url_for('insurance_authorizations') }}">Autorizações</a>
+<a class="botao" href="{{ url_for('insurance_guides') }}">Guias</a>
+<a class="botao" href="{{ url_for('insurance_batches') }}">Lotes</a></p>
+{% if glosa_alerts %}<div class="alerta erro"><strong>Prazos de recurso próximos/vencidos ({{ alert_days }} dias):</strong>
+{% for g in glosa_alerts %}<br>Guia {{ g.guide.guide_number }} ({{ g.guide.patient.name }}) — {{ fmt_money(g.amount_cents) }}, recorrer até {{ g.appeal_deadline.strftime('%d/%m/%Y') }}{% if g.appeal_overdue %} <strong>VENCIDO</strong>{% endif %}.{% endfor %}</div>{% endif %}
+{% if user.role in ['admin','financeiro'] %}
+<section class="cartao">
+  <h2>Registrar glosa</h2>
+  <form method="post" action="{{ url_for('insurance_glosa_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Guia <select name="guide_id" required><option value="">— selecione —</option>
+        {% for g in guides %}<option value="{{ g.id }}">{{ g.guide_number }} · {{ g.patient.name }} · {{ g.operator.name }} · {{ fmt_money(g.total_cents) }}</option>{% endfor %}</select></label>
+      <label>Valor glosado (R$) <input name="amount" required inputmode="decimal"></label>
+      <label>Código do motivo (ANS) <input name="reason_code" placeholder="Ex.: 1207"></label>
+      <label>Notificada em <input name="notified_at" type="date" value="{{ today.isoformat() }}"></label>
+      <label>Prazo de recurso <input name="appeal_deadline" type="date"><span class="mutado">vazio = prazo da operadora</span></label>
+    </div>
+    <label>Motivo descrito pela operadora <input name="reason_description"></label>
+    <button class="primario" type="submit">Registrar glosa</button>
+  </form>
+  <form method="post" enctype="multipart/form-data" action="{{ url_for('insurance_return_import') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="back" value="{{ url_for('insurance_glosas') }}">
+    <label>Ou importe o retorno da operadora (CSV/XML simplificado — baixa recebimentos e cria glosas)
+      <input type="file" name="file" accept=".csv,.xml,text/csv,application/xml"></label>
+    <button type="submit">Importar retorno</button>
+  </form>
+</section>
+{% endif %}
+<section class="cartao">
+{% if glosas %}
+{% for g in glosas %}
+<div class="cartao">
+  <p><strong>Guia <a href="{{ url_for('insurance_guide_detail', gid=g.guide_id) }}">{{ g.guide.guide_number }}</a></strong>
+  · {{ g.guide.patient.name }} · {{ g.guide.operator.name }} ·
+  glosado <strong>{{ fmt_money(g.amount_cents) }}</strong> ·
+  motivo {{ g.reason_code }} {{ g.reason_description }} ·
+  notificada {{ g.notified_at.strftime('%d/%m/%Y') }} ·
+  recorrer até <strong>{{ g.appeal_deadline.strftime('%d/%m/%Y') if g.appeal_deadline else '—' }}</strong>
+  {% if g.appeal_overdue %}<span class="status recusado">prazo vencido</span>{% endif %}
+  · <span class="status {{ 'aprovado' if g.status=='deferida' else 'recusado' if g.status=='indeferida' else '' }}">{{ g.status }}</span></p>
+  {% for a in g.appeals %}
+  <p class="mutado">Recurso #{{ a.id }} ({{ a.status }}{% if a.protocol %}, protocolo {{ a.protocol }}{% endif %}{% if a.sent_at %}, enviado {{ a.sent_at.strftime('%d/%m/%Y') }}{% endif %}): {{ a.text }}
+  {% if a.result %}<br>Resultado: {{ a.result }}{% if a.recovered_cents %} · recuperado {{ fmt_money(a.recovered_cents) }}{% endif %}{% endif %}</p>
+  {% if user.role in ['admin','financeiro'] %}
+  <form class="inline" method="post" action="{{ url_for('insurance_appeal_update', aid=a.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <select name="status">{% for s in appeal_statuses %}<option value="{{ s }}" {% if s==a.status %}selected{% endif %}>{{ s }}</option>{% endfor %}</select>
+    <input name="protocol" placeholder="protocolo" size="12" value="{{ a.protocol }}">
+    <input name="result" placeholder="resultado" size="24" value="{{ a.result }}">
+    <input name="recovered" placeholder="recuperado R$" size="12" inputmode="decimal">
+    <button type="submit">Atualizar recurso</button>
+  </form>
+  {% endif %}
+  {% endfor %}
+  {% if user.role in ['admin','financeiro'] %}
+  <form method="post" action="{{ url_for('insurance_appeal_new', gid=g.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Novo recurso (texto) <textarea name="text" placeholder="Justificativa, documentos anexados, referência à autorização/guia…"></textarea></label>
+    <div class="linha">
+      <label>Status <select name="status"><option value="rascunho">rascunho</option><option value="enviado">enviado</option></select></label>
+      <label>Protocolo <input name="protocol"></label>
+      <label>Enviado em <input name="sent_at" type="date" value="{{ today.isoformat() }}"></label>
+    </div>
+    <button class="primario" type="submit">Registrar recurso</button>
+  </form>
+  <form class="inline" method="post" action="{{ url_for('insurance_glosa_status', gid=g.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <select name="status">{% for s in statuses %}<option value="{{ s }}" {% if s==g.status %}selected{% endif %}>{{ s }}</option>{% endfor %}</select>
+    <button type="submit">Atualizar status da glosa</button>
+  </form>
+  {% endif %}
+</div>
+{% endfor %}
+{% else %}<p>Nenhuma glosa registrada. 🎉</p>{% endif %}
+</section>
+{% endblock %}

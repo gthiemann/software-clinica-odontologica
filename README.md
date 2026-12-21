@@ -194,6 +194,14 @@ docker compose logs -f app
 | `SIGNATURE_PROVIDER/API_URL/API_TOKEN` | provedor externo de assinatura |
 | `SIGNATURE_LINK_DAYS` | validade do link de aceite (padrão 7, máx. 30) |
 | `INTEGRATION_HTTP_TIMEOUT` | timeout (s) das chamadas a provedores (padrão 15) |
+| `INSURANCE_API_URL/TOKEN` | API genérica de convênio (elegibilidade/autorização); vazio = manual registrado |
+| `INSURANCE_ALERT_DAYS` | janela dos alertas de autorização/glosa (padrão 7 dias) |
+| `CLINIC_CNPJ` | CNPJ da clínica (XML TISS; se vazio usa `NFSE_CLINIC_CNPJ`) |
+| `CLINIC_CNES` | CNES da clínica (obrigatório no XML TISS) |
+| `INSURANCE_PROVIDER_NAME` | nome do profissional executante no XML |
+| `INSURANCE_PROVIDER_CRO/UF` | CRO e UF do executante (obrigatórios no XML) |
+| `INSURANCE_PROVIDER_CBOS` | CBOS do executante (padrão 223208, cirurgião-dentista clínico) |
+| `TISS_VERSION` | versão do componente de comunicação TISS no XML (padrão 4.03.00; confira a acordada com cada operadora) |
 
 ## WhatsApp por QR Code (teste, sem a Meta)
 
@@ -502,16 +510,120 @@ falhar, o link de aceite interno é gerado mesmo assim e o erro fica
 registrado. O retorno de status do provedor (webhook) ainda não é
 automático: confira no provedor e, se preciso, cancele/reemita aqui.
 
+## Convênio sem glosa evitável (Bloco 3)
+
+Operadoras, tabela TUSS, elegibilidade/autorização, guia GTO/TISS
+com validação pré-envio, lote, retorno, glosa/recurso e baixa do
+recebimento. Menu **Convênios** (admin/financeiro/recepção; cadastro
+de operadora/tabela, baixa, glosa e importação de retorno são só
+admin/financeiro; prontuário continua só dentista/admin).
+
+### Ativação (sem contratar nada)
+
+1. Preencha no `.env` os dados do prestador que vão no XML:
+   `CLINIC_CNES`, `INSURANCE_PROVIDER_CRO`,
+   `INSURANCE_PROVIDER_CRO_UF`, `INSURANCE_PROVIDER_NAME` (e
+   `CLINIC_CNPJ` se ainda não houver `NFSE_CLINIC_CNPJ`). Sem
+   CNES/CRO a validação pré-envio barra a guia — de propósito.
+2. Suba o app (`docker compose up -d --build`) e cadastre cada
+   operadora em **Convênios**: nome, registro ANS, **código do
+   prestador na operadora** (o código da clínica no contrato),
+   prazos (validade da autorização, envio da guia, recurso de
+   glosa), se exige autorização prévia, carências e documentos
+   exigidos.
+3. Cadastre a **tabela de procedimentos** de cada operadora
+   (código TUSS × valor do contrato), um a um ou importando CSV
+   `codigo_tuss;descricao;valor`. É contra ela que a validação
+   confere código fora da tabela e valor divergente.
+4. Vincule o paciente à operadora no cadastro (operadora,
+   carteirinha, validade, plano) e, se quiser, o orçamento/atendimento
+   (itens do orçamento ganharam campo de código TUSS).
+
+### Dia a dia
+
+- **Elegibilidade/autorização** (**Convênios → Autorizações**): sem
+  API, verifique/solicite no portal ou telefone da operadora e
+  registre resultado, protocolo, número da guia/senha e validade.
+  Autorização vencendo/vencida aparece em alerta (janela
+  `INSURANCE_ALERT_DAYS`, padrão 7 dias; o menu mostra a contagem).
+- **Guia** (**Convênios → Guias**, ou botão "Gerar guia de convênio"
+  no orçamento): nasce do orçamento/atendimento autorizado (itens
+  copiados com TUSS) ou manual. **Validar pré-envio** aponta, em
+  linguagem acionável: sem autorização (quando a operadora exige),
+  autorização vencida/negada, código fora da tabela, valor
+  divergente da tabela, carteirinha ausente/vencida, prazo de envio
+  vencido, operadora sem registro ANS/código do prestador e
+  CNES/CRO não configurados. Guia com erro não fecha lote nem é
+  enviada.
+- **Lote** (**Convênios → Lotes**): até 100 guias da mesma
+  operadora, numeração automática. Fechar valida todas; depois
+  baixe o **XML TISS** (`mensagemTISS/loteGuias/guiaOdontologia`,
+  versão em `TISS_VERSION`), envie no portal/API da operadora e
+  registre o protocolo de envio aqui.
+- **Retorno**: importe o arquivo simplificado da operadora ou
+  registre manualmente. Formatos aceitos — CSV com cabeçalho
+  `guia;status;valor_pago;protocolo;motivo_glosa_codigo;motivo_glosa;valor_glosa`
+  (guia = número da guia do prestador) ou XML
+  `<retorno><guia numero="" status="" valorPago="" protocolo=""><glosa codigo="" valor="" motivo=""/></guia></retorno>`.
+  A importação baixa o recebimento no financeiro (forma "Convênio",
+  vinculado ao orçamento), cria as glosas com prazo de recurso e
+  não duplica ao reimportar o mesmo arquivo. Recebimento também
+  pode ser baixado manualmente na tela da guia (admin/financeiro).
+- **Glosas e recursos** (**Convênios → Glosas**): valor, código do
+  motivo ANS, data da notificação e prazo de recurso (calculado
+  pelo prazo da operadora, editável), com alerta de prazo
+  próximo/vencido. Recurso com texto, protocolo, envio e resultado;
+  recurso deferido com valor recuperado baixa o recebimento no
+  financeiro.
+
+### API de convênio (opcional)
+
+Se um dia houver uma API/agregador de elegibilidade/autorização,
+preencha `INSURANCE_API_URL` e `INSURANCE_API_TOKEN` (só no `.env`
+do servidor). Contrato genérico esperado (JSON, `Authorization:
+Bearer <INSURANCE_API_TOKEN>`): `POST {INSURANCE_API_URL}/eligibility`
+com `{operator_ans, card_number, patient_name, patient_cpf}`
+devolvendo `{eligible, protocol, details}`; `POST
+{INSURANCE_API_URL}/authorizations` com `{operator_ans,
+card_number, patient_name, tuss_code, description, quantity,
+budget_id}` devolvendo `{id, status, guide_number, protocol,
+valid_until}`; `GET {INSURANCE_API_URL}/authorizations/{id}` para
+consultar status. Operadoras/portais reais têm formatos próprios
+(webservice TISS com certificado, por exemplo) — confirme o
+contrato/adaptador antes de contratar; sem API, o fluxo manual
+registrado funciona inteiro.
+
+### Limitações do Bloco 3
+
+- O XML segue a estrutura TISS odontológica sintetizada
+  (cabeçalho, lote, guiaOdontologia, procedimentos TUSS, total,
+  hash MD5 no epílogo), mas **não foi validado contra o XSD de
+  nenhuma operadora real**: antes do primeiro envio de verdade,
+  confira com a operadora a versão acordada (`TISS_VERSION`),
+  códigos de domínio (tipo de atendimento/faturamento, tabela 22)
+  e campos condicionais (situação inicial/odontograma, anexos).
+  O envio em si continua sendo pelo portal/API da operadora — o
+  sistema gera o arquivo e registra protocolo/retorno.
+- Elegibilidade/autorização por API usam contrato genérico
+  documentado; nenhum provedor/portal real foi testado.
+- A tabela TUSS é a que a clínica cadastrar/importar: o sistema
+  não baixa tabela oficial nem reajustes automaticamente.
+- Glosa/recurso são controle interno (texto e prazos); o recurso
+  em si é enviado pelo canal da operadora.
+
+
 ## Perfis
 
 - **admin**: tudo, inclusive usuários
 - **recepção**: pacientes (cadastro), agenda, orçamentos, baixa de
-  estoque, cobranças Pix e assinaturas (não vê financeiro,
-  conciliação, NFS-e nem prontuário; baixa de Pix é só
-  admin/financeiro)
+  estoque, cobranças Pix, assinaturas e convênios (elegibilidade,
+  autorização, guias e lotes; não cadastra operadora/tabela, não
+  baixa recebimento nem importa retorno; não vê financeiro,
+  conciliação, NFS-e nem prontuário)
 - **dentista**: agenda, pacientes, prontuário/evolução, orçamentos,
   baixa de estoque
 - **financeiro**: financeiro, Pix, conciliação, NFS-e, assinaturas,
+  convênios completo (operadoras/tabelas, baixa, glosas/recursos),
   estoque completo (produto/entrada), orçamentos (não vê prontuário)
 
 Dentistas são usuários com perfil `dentista` (criados em Usuários);
@@ -524,8 +636,8 @@ são eles que aparecem na agenda.
 - Interação natural por regras/intenções em pt-BR; LLM é ponto de
   extensão opcional desligado (`whatsapp.py: llm_reply`)
 - Sem odontograma visual, anexos de imagem/raio-X, prescrição/atestado
-- Sem pesquisa automática de preços/compras, TISS/guias, contas a
-  pagar, parcelas/inadimplência, relatórios além do dashboard
+- Sem pesquisa automática de preços/compras, contas a pagar,
+  parcelas/inadimplência, relatórios além do dashboard
 - Pix manual não tem confirmação automática do banco; provedores
   Pix/NFS-e/assinatura usam contrato HTTP genérico documentado —
   provedor real com formato próprio exige adaptador

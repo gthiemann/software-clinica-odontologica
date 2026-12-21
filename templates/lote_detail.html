@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Lote {{ batch.number }} — {{ batch.operator.name }}</h1>
+<p><a href="{{ url_for('insurance_batches') }}">← lotes</a> · <a href="{{ url_for('insurance_guides') }}">guias</a> · <a href="{{ url_for('insurance_glosas') }}">glosas</a></p>
+<section class="cartao">
+  <p>Status: <span class="status {{ 'aprovado' if batch.status in ['fechado','enviado','retornado'] else '' }}">{{ batch.status }}</span>
+  · {{ batch.guides|length }} guia(s) · total {{ fmt_money(batch.total_cents) }}
+  {% if batch.protocol %}· protocolo {{ batch.protocol }}{% endif %}
+  {% if batch.submitted_at %}· enviado em {{ batch.submitted_at.strftime('%d/%m/%Y') }}{% endif %}
+  {% if batch.returned_at %}· retorno em {{ batch.returned_at.strftime('%d/%m/%Y') }}{% endif %}</p>
+  <table><tr><th>Guia</th><th>Paciente</th><th>Total / recebido</th><th>Status</th><th>Validação pré-envio</th></tr>
+  {% for g in batch.guides %}
+  <tr><td><a href="{{ url_for('insurance_guide_detail', gid=g.id) }}">{{ g.guide_number }}</a></td>
+  <td>{{ g.patient.name }}</td>
+  <td>{{ fmt_money(g.total_cents) }} / {{ fmt_money(g.received_cents) }}</td>
+  <td>{{ g.status }}</td>
+  <td>{% if errors[g.id] %}<span class="mutado">{{ errors[g.id]|join(' | ') }}</span>{% else %}sem erros{% endif %}</td></tr>
+  {% endfor %}</table>
+  <p>
+    {% if batch.status == 'aberto' %}
+    <form class="inline" method="post" action="{{ url_for('insurance_batch_close', bid=batch.id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="primario" type="submit">Validar e fechar lote</button></form>
+    {% endif %}
+    <a class="botao" href="{{ url_for('insurance_batch_xml', bid=batch.id) }}">Baixar XML TISS do lote</a>
+  </p>
+  {% if batch.status == 'fechado' and user.role in ['admin','financeiro'] %}
+  <form method="post" action="{{ url_for('insurance_batch_send', bid=batch.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Protocolo de envio <input name="protocol" placeholder="protocolo do portal/API"></label>
+      <label>Data do envio <input name="submitted_at" type="date" value="{{ today.isoformat() }}"></label>
+    </div>
+    <button class="primario" type="submit">Registrar envio à operadora</button>
+    <span class="mutado">Envie o XML no portal/API da operadora e registre aqui o protocolo.</span>
+  </form>
+  {% endif %}
+</section>
+{% if user.role in ['admin','financeiro'] %}
+<section class="cartao">
+  <h2>Retorno da operadora</h2>
+  <form method="post" enctype="multipart/form-data" action="{{ url_for('insurance_return_import') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="batch_id" value="{{ batch.id }}">
+    <input type="hidden" name="back" value="{{ url_for('insurance_batch_detail', bid=batch.id) }}">
+    <label>Arquivo de retorno simplificado (CSV <code>guia;status;valor_pago;protocolo;motivo_glosa_codigo;motivo_glosa;valor_glosa</code> ou XML — ver README Bloco 3)
+      <input type="file" name="file" accept=".csv,.xml,text/csv,application/xml"></label>
+    <button class="primario" type="submit">Importar retorno (baixa + glosas)</button>
+  </form>
+  <form method="post" action="{{ url_for('insurance_batch_return', bid=batch.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Protocolo do demonstrativo <input name="protocol"></label>
+      <label>Data do retorno <input name="returned_at" type="date" value="{{ today.isoformat() }}"></label>
+    </div>
+    <button type="submit">Registrar retorno manual (sem arquivo)</button>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

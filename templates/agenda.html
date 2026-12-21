@@ -55,6 +55,11 @@
     </div>
     <div class="linha">
       <label>Procedimento <input name="procedure" placeholder="Avaliação, limpeza…"></label>
+      <label>Operadora (opcional)
+        <select name="insurer_operator_id">
+          <option value="">— a do paciente —</option>
+          {% for o in operators %}<option value="{{ o.id }}">{{ o.name }}</option>{% endfor %}
+        </select></label>
       <label>Observações <input name="notes"></label>
     </div>
     <label><input type="checkbox" name="force" value="1" style="width:auto"> Encaixe (permitir conflito de horário)</label>

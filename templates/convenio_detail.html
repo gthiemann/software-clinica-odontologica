@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ op.name }} {% if not op.active %}<span class="status recusado">inativa</span>{% endif %}</h1>
+<p><a href="{{ url_for('insurance_operators') }}">← operadoras</a> ·
+<a href="{{ url_for('insurance_authorizations') }}">autorizações</a> ·
+<a href="{{ url_for('insurance_guides') }}">guias</a> ·
+<a href="{{ url_for('insurance_batches') }}">lotes</a> ·
+<a href="{{ url_for('insurance_glosas') }}">glosas</a></p>
+<section class="cartao">
+  <h2>Dados e regras</h2>
+  {% if user.role in ['admin','financeiro'] %}
+  <form method="post" action="{{ url_for('insurance_operator_edit', oid=op.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Nome* <input name="name" required value="{{ op.name }}"></label>
+      <label>Registro ANS <input name="ans_registry" value="{{ op.ans_registry }}"></label>
+      <label>Código do prestador na operadora <input name="provider_code" value="{{ op.provider_code }}"></label>
+      <label>Portal <input name="portal_url" value="{{ op.portal_url }}"></label>
+    </div>
+    <div class="linha">
+      <label>Validade autorização (dias) <input name="auth_deadline_days" type="number" value="{{ op.auth_deadline_days }}" min="0"></label>
+      <label>Prazo envio guia (dias) <input name="submission_deadline_days" type="number" value="{{ op.submission_deadline_days }}" min="0"></label>
+      <label>Prazo recurso glosa (dias) <input name="appeal_deadline_days" type="number" value="{{ op.appeal_deadline_days }}" min="0"></label>
+      <label>Ativa
+        <select name="active"><option value="1" {% if op.active %}selected{% endif %}>sim</option><option value="0" {% if not op.active %}selected{% endif %}>não</option></select></label>
+    </div>
+    <label><input type="checkbox" name="requires_prior_auth" value="1" style="width:auto" {% if op.requires_prior_auth %}checked{% endif %}> Exige autorização prévia</label>
+    <label>Carências / observações <input name="waiting_period_notes" value="{{ op.waiting_period_notes }}"></label>
+    <label>Documentos exigidos <input name="required_documents" value="{{ op.required_documents }}"></label>
+    <label>Observações <input name="notes" value="{{ op.notes }}"></label>
+    <button class="primario" type="submit">Salvar</button>
+  </form>
+  {% else %}
+  <p>Registro ANS: {{ op.ans_registry or '—' }} · código prestador: {{ op.provider_code or '—' }} ·
+  autorização prévia: {{ 'exige' if op.requires_prior_auth else 'não exige' }} ·
+  prazos: autorização {{ op.auth_deadline_days }}d, envio {{ op.submission_deadline_days }}d, recurso {{ op.appeal_deadline_days }}d.</p>
+  {% if op.waiting_period_notes %}<p>Carências: {{ op.waiting_period_notes }}</p>{% endif %}
+  {% if op.required_documents %}<p>Documentos exigidos: {{ op.required_documents }}</p>{% endif %}
+  {% endif %}
+</section>
+<section class="cartao">
+  <h2>Tabela de procedimentos (TUSS × valor)</h2>
+  <p class="mutado">A validação pré-envio da guia confere código e valor contra esta tabela. Mantenha os valores do contrato/reajuste vigente.</p>
+  {% if user.role in ['admin','financeiro'] %}
+  <form method="post" action="{{ url_for('insurance_procedure_new', oid=op.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Código TUSS* <input name="tuss_code" required placeholder="Ex.: 81000030"></label>
+      <label>Descrição <input name="description" placeholder="Consulta odontológica"></label>
+      <label>Valor (R$)* <input name="value" required inputmode="decimal" placeholder="80,00"></label>
+    </div>
+    <button class="primario" type="submit">Adicionar à tabela</button>
+  </form>
+  <form method="post" enctype="multipart/form-data" action="{{ url_for('insurance_procedures_import', oid=op.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Importar tabela CSV (<code>codigo_tuss;descricao;valor</code> — atualiza códigos existentes)
+      <input type="file" name="file" accept=".csv,text/csv"></label>
+    <button type="submit">Importar CSV</button>
+  </form>
+  {% endif %}
+  {% if op.procedures %}
+  <table><tr><th>TUSS</th><th>Descrição</th><th>Valor</th><th>Ativo</th>{% if user.role in ['admin','financeiro'] %}<th>Editar</th>{% endif %}</tr>
+  {% for i in op.procedures %}
+  <tr><td>{{ i.tuss_code }}</td><td>{{ i.description }}</td><td>{{ fmt_money(i.value_cents) }}</td>
+  <td>{{ 'sim' if i.active else 'não' }}</td>
+  {% if user.role in ['admin','financeiro'] %}
+  <td><form class="inline" method="post" action="{{ url_for('insurance_procedure_edit', iid=i.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input name="description" value="{{ i.description }}" size="24">
+    <input name="value" value="{{ '%.2f'|format(i.value_cents/100) }}" size="8" inputmode="decimal">
+    <select name="active"><option value="1" {% if i.active %}selected{% endif %}>ativo</option><option value="0" {% if not i.active %}selected{% endif %}>inativo</option></select>
+    <button type="submit">Salvar</button></form></td>
+  {% endif %}</tr>
+  {% endfor %}</table>
+  {% else %}<p>Tabela vazia: adicione os procedimentos do contrato (manual ou CSV) antes de gerar guias.</p>{% endif %}
+</section>
+{% endblock %}

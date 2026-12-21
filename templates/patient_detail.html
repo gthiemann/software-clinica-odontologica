@@ -5,6 +5,8 @@
   <p>
     {{ 'Convênio: ' + p.insurer if p.payer_type=='convenio' else 'Particular' }}
     {% if p.insurer_card %}· carteirinha {{ p.insurer_card }}{% endif %}
+    {% if p.insurer_card_expiry %}· validade {{ p.insurer_card_expiry.strftime('%d/%m/%Y') }}{% endif %}
+    {% if p.insurer_plan %}· plano {{ p.insurer_plan }}{% endif %}
     {% if p.cpf %}· CPF {{ p.cpf }}{% endif %}
     {% if p.birth_date %}· nasc. {{ p.birth_date.strftime('%d/%m/%Y') }}{% endif %}<br>
     {% if p.phone %}📱 {{ p.phone }}{% endif %}
@@ -18,6 +20,7 @@
   {% if user.role in ['admin','dentista'] %}<a class="botao" href="{{ url_for('patient_record', pid=p.id) }}">Prontuário</a>{% endif %}
   <a class="botao" href="{{ url_for('agenda') }}">Agendar</a>
   <a class="botao" href="{{ url_for('budgets') }}">Novo orçamento</a>
+  {% if user.role in ['admin','financeiro','recepcao'] %}<a class="botao" href="{{ url_for('insurance_authorizations') }}">Convênio: elegibilidade/autorização</a>{% endif %}
 </section>
 
 <section class="cartao">

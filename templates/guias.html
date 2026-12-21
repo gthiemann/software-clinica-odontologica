@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Convênios — guias GTO/TISS</h1>
+<p><a class="botao" href="{{ url_for('insurance_operators') }}">Operadoras</a>
+<a class="botao" href="{{ url_for('insurance_authorizations') }}">Autorizações</a>
+<a class="botao" href="{{ url_for('insurance_batches') }}">Lotes</a>
+<a class="botao" href="{{ url_for('insurance_glosas') }}">Glosas</a></p>
+<p>{% for s in statuses %}<a href="{{ url_for('insurance_guides', status=s) }}">{{ s }}</a>{% if not loop.last %} · {% endif %}{% endfor %} · <a href="{{ url_for('insurance_guides') }}">todas</a></p>
+<section class="cartao">
+  <h2>Nova guia</h2>
+  <p class="mutado">A partir de um orçamento autorizado, os itens são copiados (com o TUSS do item do orçamento) se você não preencher procedimentos abaixo. Valor vazio usa o valor da tabela da operadora.</p>
+  <form method="post" action="{{ url_for('insurance_guide_new') }}" id="form-guia">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Operadora <select name="operator_id"><option value="">— do orçamento/paciente —</option>
+        {% for o in operators %}<option value="{{ o.id }}" {% if pre_budget and pre_budget.insurer_operator_id==o.id %}selected{% endif %}>{{ o.name }}</option>{% endfor %}</select></label>
+      <label>Paciente <select name="patient_id"><option value="">— do orçamento —</option>
+        {% for p in patients %}<option value="{{ p.id }}" {% if pre_budget and pre_budget.patient_id==p.id %}selected{% endif %}>{{ p.name }}{% if p.insurer %} ({{ p.insurer }}){% endif %}</option>{% endfor %}</select></label>
+      <label>Orçamento <select name="budget_id"><option value="">— sem orçamento —</option>
+        {% for b in budgets %}<option value="{{ b.id }}" {% if pre_budget and pre_budget.id==b.id %}selected{% endif %}>#{{ b.id }} {{ b.patient.name }} — {{ fmt_money(b.total_cents) }}</option>{% endfor %}</select></label>
+      <label>Autorização <select name="authorization_id"><option value="">— sem autorização —</option>
+        {% for a in auths %}<option value="{{ a.id }}">{{ a.patient.name }} · {{ a.operator.name }} · guia {{ a.guide_number or a.id }}{% if a.valid_until %} até {{ a.valid_until.strftime('%d/%m/%Y') }}{% endif %}</option>{% endfor %}</select></label>
+    </div>
+    <div class="linha">
+      <label>Data do atendimento <input name="service_date" type="date" value="{{ today.isoformat() }}"></label>
+      <label>Nº da guia (prestador) <input name="guide_number" placeholder="vazio = automático GTO-000001"></label>
+      <label>Observações <input name="notes"></label>
+    </div>
+    <table id="itens-guia">
+      <tr><th>TUSS</th><th>Procedimento</th><th>Dente</th><th>Face</th><th>Qtd</th><th>Valor unit. (R$)</th></tr>
+      <tr class="item-guia">
+        <td><input name="item_tuss" placeholder="81000030"></td>
+        <td><input name="item_description" placeholder="da tabela se vazio"></td>
+        <td><input name="item_tooth" placeholder="36"></td>
+        <td><input name="item_face" placeholder="MOD"></td>
+        <td><input name="item_qty" type="number" value="1" min="1"></td>
+        <td><input name="item_value" placeholder="da tabela" inputmode="decimal"></td>
+      </tr>
+    </table>
+    <button type="button" id="add-item-guia">+ adicionar procedimento</button>
+    <button class="primario" type="submit">Criar guia (rascunho)</button>
+  </form>
+</section>
+<section class="cartao">
+{% if guides %}
+<table><tr><th>Guia</th><th>Paciente / operadora</th><th>Atendimento</th><th>Total / recebido</th><th>Status</th><th></th></tr>
+{% for g in guides %}
+<tr><td>{{ g.guide_number }}{% if g.batch %}<br><span class="mutado">{{ g.batch.number }}</span>{% endif %}</td>
+<td>{{ g.patient.name }}<br><span class="mutado">{{ g.operator.name }}</span></td>
+<td>{{ g.service_date.strftime('%d/%m/%Y') if g.service_date else '' }}
+{% if g.submission_deadline %}<br><span class="mutado">enviar até {{ g.submission_deadline.strftime('%d/%m/%Y') }}</span>{% endif %}</td>
+<td>{{ fmt_money(g.total_cents) }} / {{ fmt_money(g.received_cents) }}</td>
+<td><span class="status {{ 'aprovado' if g.status in ['pronta','paga'] else 'recusado' if g.status in ['glosada','cancelada','erro'] else '' }}">{{ g.status }}</span></td>
+<td><a href="{{ url_for('insurance_guide_detail', gid=g.id) }}">abrir / validar</a></td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhuma guia neste filtro.</p>{% endif %}
+</section>
+<script>
+document.getElementById('add-item-guia').onclick=function(){
+  var t=document.getElementById('itens-guia');
+  var r=t.querySelector('.item-guia').cloneNode(true);
+  r.querySelectorAll('input').forEach(function(i){i.value=i.name==='item_qty'?'1':'';});
+  t.appendChild(r);
+};
+</script>
+{% endblock %}

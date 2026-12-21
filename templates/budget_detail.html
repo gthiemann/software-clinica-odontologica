@@ -5,14 +5,15 @@
   <p>Criado em {{ b.created_at|localtime('%d/%m/%Y') }} ·
   <span class="status {{ b.status }}">{{ b.status }}</span>
   {% if b.notes %}· {{ b.notes }}{% endif %}</p>
-  <table><tr><th>Procedimento</th><th>Dente/face</th><th>Qtd</th><th>Unit.</th><th>Subtotal</th></tr>
+  {% if b.insurer_operator %}<p>Convênio: <strong>{{ b.insurer_operator.name }}</strong></p>{% endif %}
+  <table><tr><th>Procedimento</th><th>TUSS</th><th>Dente/face</th><th>Qtd</th><th>Unit.</th><th>Subtotal</th></tr>
   {% for i in b.items %}
-  <tr><td>{{ i.description }}</td><td>{{ i.tooth }}</td><td>{{ i.qty }}</td>
+  <tr><td>{{ i.description }}</td><td>{{ i.tuss_code }}</td><td>{{ i.tooth }}</td><td>{{ i.qty }}</td>
   <td>{{ fmt_money(i.unit_cents) }}</td><td>{{ fmt_money(i.qty*i.unit_cents) }}</td></tr>
   {% endfor %}
-  <tr><th colspan="4">Total</th><th>{{ fmt_money(b.total_cents) }}</th></tr>
-  <tr><td colspan="4">Recebido</td><td>{{ fmt_money(paid) }}</td></tr>
-  <tr><td colspan="4">Saldo</td><td>{{ fmt_money(b.total_cents-paid) }}</td></tr>
+  <tr><th colspan="5">Total</th><th>{{ fmt_money(b.total_cents) }}</th></tr>
+  <tr><td colspan="5">Recebido</td><td>{{ fmt_money(paid) }}</td></tr>
+  <tr><td colspan="5">Saldo</td><td>{{ fmt_money(b.total_cents-paid) }}</td></tr>
   </table>
   <form class="inline nao-imprimir" method="post" action="{{ url_for('budget_status', bid=b.id) }}">
     <input type="hidden" name="csrf" value="{{ csrf }}">
@@ -23,6 +24,7 @@
   </form>
   <button class="nao-imprimir" onclick="window.print()">Imprimir</button>
   <a class="botao nao-imprimir" href="{{ url_for('pix_list', orcamento=b.id) }}">Cobrar via Pix</a>
+  {% if user.role in ['admin','financeiro','recepcao'] %}<a class="botao nao-imprimir" href="{{ url_for('insurance_guides', orcamento=b.id) }}">Gerar guia de convênio</a>{% endif %}
   <a class="botao nao-imprimir" href="{{ url_for('signatures', orcamento=b.id) }}">Assinatura do orçamento</a>
   {% if user.role in ['admin','financeiro'] %}<a class="botao nao-imprimir" href="{{ url_for('nfse_list') }}">NFS-e</a>{% endif %}
 </section>

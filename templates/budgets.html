@@ -10,10 +10,16 @@
         <option value="">— selecione —</option>
         {% for p in patients %}<option value="{{ p.id }}">{{ p.name }}{% if p.payer_type=='convenio' %} ({{ p.insurer }}){% endif %}</option>{% endfor %}
       </select></label>
+    <label>Operadora de convênio (opcional)
+      <select name="insurer_operator_id">
+        <option value="">— particular / a do paciente —</option>
+        {% for o in operators %}<option value="{{ o.id }}">{{ o.name }}</option>{% endfor %}
+      </select></label>
     <table id="itens">
-      <tr><th>Procedimento</th><th>Dente/face</th><th>Qtd</th><th>Valor unit. (R$)</th></tr>
+      <tr><th>Procedimento</th><th>Código TUSS</th><th>Dente/face</th><th>Qtd</th><th>Valor unit. (R$)</th></tr>
       <tr class="item">
         <td><input name="description" placeholder="Restauração resina"></td>
+        <td><input name="tuss_code" placeholder="85100196"></td>
         <td><input name="tooth" placeholder="36"></td>
         <td><input name="qty" type="number" value="1" min="1"></td>
         <td><input name="unit_value" placeholder="250,00" inputmode="decimal"></td>

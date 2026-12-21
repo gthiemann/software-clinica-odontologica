@@ -20,6 +20,7 @@
     {% if user.role in ['admin','financeiro','recepcao'] %}<a href="{{ url_for('pix_list') }}">Pix</a>{% endif %}
     {% if user.role in ['admin','financeiro'] %}<a href="{{ url_for('reconciliation') }}">Conciliação</a>
     <a href="{{ url_for('nfse_list') }}">NFS-e</a>{% endif %}
+    {% if user.role in ['admin','financeiro','recepcao'] %}<a href="{{ url_for('insurance_operators') }}">Convênios{% if insurance_alerts %} ({{ insurance_alerts }}){% endif %}</a>{% endif %}
     <a href="{{ url_for('signatures') }}">Assinaturas</a>
     <a href="{{ url_for('stock') }}">Estoque</a>
     {% if user.role == 'admin' %}<a href="{{ url_for('users') }}">Usuários</a>

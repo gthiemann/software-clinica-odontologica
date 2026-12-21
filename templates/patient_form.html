@@ -19,8 +19,17 @@
         <option value="particular" {% if p.payer_type!='convenio' %}selected{% endif %}>Particular</option>
         <option value="convenio" {% if p.payer_type=='convenio' %}selected{% endif %}>Convênio</option>
       </select></label>
-    <label>Convênio <input name="insurer" value="{{ p.insurer or '' }}"></label>
+    <label>Operadora cadastrada
+      <select name="insurer_operator_id">
+        <option value="">— nenhuma / texto livre —</option>
+        {% for o in operators %}<option value="{{ o.id }}" {% if p.insurer_operator_id==o.id %}selected{% endif %}>{{ o.name }}</option>{% endfor %}
+      </select></label>
+    <label>Convênio (texto livre) <input name="insurer" value="{{ p.insurer or '' }}"></label>
     <label>Nº carteirinha <input name="insurer_card" value="{{ p.insurer_card or '' }}"></label>
+  </div>
+  <div class="linha">
+    <label>Validade da carteirinha <input name="insurer_card_expiry" type="date" value="{{ p.insurer_card_expiry.isoformat() if p.insurer_card_expiry else '' }}"></label>
+    <label>Plano <input name="insurer_plan" value="{{ p.insurer_plan or '' }}"></label>
   </div>
   <label>Alertas clínicos (alergias, gestante, anticoagulante…)
     <input name="alerts" value="{{ p.alerts or '' }}"></label>

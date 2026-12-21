@@ -386,3 +386,267 @@ limitações e pendências. Atualizar a cada bloco entregue.
 5. Testar a conciliação com um extrato real (OFX/CSV) do banco da
    clínica e conferir as sugestões de casamento com recebimentos
    de verdade antes de usar no fechamento do mês.
+
+## Bloco 3 — Convênio sem glosa evitável (2026-12-20)
+
+### Achado inicial
+
+- Base: Blocos 1–2 entregues, **48 testes passando** (conferido no
+  início do bloco), `app.py` monolítico. `site/` e
+  `whatsapp_gateway/` não foram tocados; nenhum push.
+- Paciente já tinha `payer_type`/`insurer` (texto livre)/
+  `insurer_card`, sem validade da carteirinha, plano nem vínculo com
+  cadastro de operadora; orçamento não tinha operadora nem código
+  TUSS no item; `Payment` já aceitava forma "Convênio" (reaproveitada
+  na baixa). `CLINIC_INSURERS` (texto do WhatsApp) continua como está.
+- Pesquisa TISS (web, sintetizada): o padrão ANS tem componentes
+  versionados separadamente; o de comunicação estava em 04.03.00 nas
+  fontes de 2026 consultadas, a versão usada é a acordada entre
+  prestador e operadora, lote de guias leva até 100 guias do mesmo
+  tipo e a guia de tratamento odontológico é a de
+  autorização/cobrança odonto. Daí o XML sintetizado
+  `mensagemTISS/cabecalho/prestadorParaOperadora/loteGuias/
+  guiasTISS/guiaOdontologia` com versão configurável
+  (`TISS_VERSION`, padrão 4.03.00) — sem fingir validação de XSD.
+
+### Implementado
+
+1. **Operadoras e tabelas** (`InsuranceOperator`,
+   `InsuranceProcedure`, telas `/convenios` e `/convenios/<id>`)
+   - Nome, registro ANS, código do prestador na operadora, portal,
+     exige autorização prévia, prazos em dias (validade da
+     autorização, envio da guia, recurso de glosa), carências/
+     observações, documentos exigidos, ativa/inativa.
+   - Tabela de procedimentos por operadora (código TUSS, descrição,
+     valor em centavos, ativo): CRUD com duplicado ativo recusado,
+     edição de valor/descrição/ativo e **importação CSV**
+     `codigo_tuss;descricao;valor` (upsert).
+   - Vínculos: paciente ganhou `insurer_operator_id`,
+     `insurer_card_expiry` e `insurer_plan` (select de operadora no
+     cadastro sincroniza o texto legado `insurer`); orçamento e
+     agendamento ganharam `insurer_operator_id` (select ou herdado
+     do paciente); item de orçamento ganhou `tuss_code` (campo no
+     formulário e na tela do orçamento). Migração leve idempotente
+     (`_ensure_columns`) + tabelas novas via `create_all`, PG/SQLite.
+2. **Elegibilidade e autorização** (`EligibilityCheck`,
+   `AuthorizationRequest`, tela `/convenios/autorizacoes`)
+   - Registro manual de verificação (data/hora, resultado
+     elegível/inelegível/erro, protocolo, detalhes) e de solicitação
+     (operadora, paciente, orçamento/atendimento, TUSS, quantidade,
+     status, número da guia/senha, protocolo, validade — padrão pelo
+     prazo da operadora), com atualização manual do retorno.
+   - **API genérica configurável** `INSURANCE_API_URL/TOKEN`
+     (contrato documentado no README: `POST /eligibility`,
+     `POST /authorizations`, `GET /authorizations/{id}`, JSON +
+     Bearer via `provider_http_json`): resultado/status/guia/
+     protocolo/validade preenchidos da resposta; erro da API fica
+     registrado como status `erro`, sem inventar autorização. Sem
+     API, pedir "consultar pela API" avisa e registra manual.
+   - Alertas de autorização vencendo/vencida (janela
+     `INSURANCE_ALERT_DAYS`, padrão 7) na tela, em `/convenios` e
+     como contagem no menu.
+3. **Guia GTO/TISS** (`InsuranceGuide`/`InsuranceGuideItem`, telas
+   `/convenios/guias` e `/convenios/guias/<id>`)
+   - Geração a partir de orçamento autorizado (itens copiados com
+     TUSS; botão "Gerar guia de convênio" no orçamento), de
+     atendimento ou manual, vinculada a operadora/paciente/
+     autorização; número automático `GTO-000001` ou informado;
+     itens editáveis enquanto rascunho/pronta (valor vazio usa a
+     tabela).
+   - **XML TISS odontológico** (`build_tiss_xml`, só stdlib
+     ElementTree): cabeçalho da transação (tipo, sequencial, data/
+     hora, prestador, registro ANS de destino, `Padrao`), lote com
+     número e até 100 guias (acima disso levanta erro),
+     `guiaOdontologia` com cabeçalho (registro ANS, número da guia
+     do prestador), número da guia da operadora/data da autorização,
+     beneficiário (carteirinha, nome, validade), contratado
+     executante (código na operadora, nome, CNES), profissional
+     (nome, CRO/UF, CBOS), procedimentos executados (data, tabela
+     22, código/descrição TUSS, dente/face, quantidade, valores),
+     total e epílogo com hash MD5 do corpo. Download por guia e
+     por lote.
+   - **Validação pré-envio** (`validate_insurance_guide`) com erros
+     acionáveis em pt-BR: operadora inativa/sem registro ANS/sem
+     código do prestador, carteirinha ausente ou vencida, paciente
+     de outra operadora, sem autorização prévia (quando exigida),
+     autorização vencida/negada/sem número, código TUSS ausente ou
+     fora da tabela, valor divergente da tabela, quantidade
+     inválida, atendimento no futuro, prazo de envio vencido e
+     CNES/CRO não configurados. Guia com erro fica rascunho, não
+     fecha lote e não é enviada.
+4. **Lote, envio, retorno e baixa** (`InsuranceBatch`,
+   `/convenios/lotes` e `/convenios/lotes/<id>`)
+   - Lote por operadora com numeração automática
+     (`LOTE-AAAAMM-0001`), seleção de guias livres, fechamento com
+     validação de todas (bloqueia listando os erros), download do
+     XML do lote, registro de envio com protocolo/data (guias viram
+     "enviada") e registro de retorno manual.
+   - **Importação de retorno simplificado** CSV
+     (`guia;status;valor_pago;protocolo;motivo_glosa_codigo;
+     motivo_glosa;valor_glosa`) ou XML
+     (`<retorno><guia numero status valorPago protocolo><glosa
+     codigo valor motivo/></guia></retorno>`, namespace ignorado):
+     atualiza status/protocolo da guia, **baixa o recebimento**
+     (cria `Payment` forma "Convênio" vinculado ao orçamento, com
+     teto no total da guia), cria glosas com prazo de recurso e
+     **não duplica** baixa/glosa ao reimportar o mesmo arquivo.
+     Recebimento manual por guia (parcial ou total) com a mesma
+     baixa e teto.
+5. **Glosa e recurso** (`InsuranceGlosa`, `InsuranceAppeal`, tela
+   `/convenios/glosas`)
+   - Glosa com valor, código do motivo ANS, descrição, data de
+     notificação e prazo de recurso calculado pelo prazo da
+     operadora (editável), status e **alerta de prazo
+     próximo/vencido** (tela, `/convenios` e menu). Recurso com
+     texto, status rascunho/enviado/deferido/indeferido, protocolo,
+     envio, resultado e valor recuperado; deferido com recuperação
+     baixa o recebimento no financeiro vinculado ao orçamento.
+6. **Perfis, auditoria, exportação e configuração**
+   - Recepção: vê operadoras/tabelas, elegibilidade, autorização,
+     guias e lotes (cria/edita guia, fecha lote). Só
+     admin/financeiro: cadastrar/editar operadora e tabela,
+     importar tabela/retorno, registrar envio, baixar recebimento,
+     glosa/recurso. Dentista: sem acesso às telas de convênio.
+     Prontuário continua só dentista/admin (testado).
+   - Auditoria em todas as ações novas (operadora, tabela,
+     elegibilidade, autorização, guia, validação, XML, lote, envio,
+     retorno, recebimento, glosa, recurso).
+   - Exportação ganhou 9 CSVs (`convenio_operadoras`,
+     `convenio_tabela_procedimentos`, `convenio_elegibilidade`,
+     `convenio_autorizacoes`, `convenio_guias`,
+     `convenio_guia_itens`, `convenio_lotes`, `convenio_glosas`,
+     `convenio_recursos_glosa`) e colunas novas em pacientes
+     (operadora/validade/plano), orçamentos (operadora) e itens
+     (TUSS).
+   - Variáveis novas no README (tabela + seção "Convênio sem glosa
+     evitável (Bloco 3)" com ativação), `.env.example` e
+     `docker-compose.yml`: `INSURANCE_API_URL/TOKEN`,
+     `INSURANCE_ALERT_DAYS`, `CLINIC_CNPJ`, `CLINIC_CNES`,
+     `INSURANCE_PROVIDER_NAME/CRO/CRO_UF/CBOS`, `TISS_VERSION`.
+     Nenhum módulo Python novo: Dockerfile inalterado (`app.py` +
+     `templates/` já copiados; 8 templates novos entram por
+     `templates/`).
+
+### Self-tests (números)
+
+- Novos: `tests/test_roadmap3_convenio.py` com **13 testes**:
+  CRUD operadora/tabela + duplicado recusado + importação CSV
+  (upsert) + edição de regras; paciente/orçamento vinculados
+  (operadora, validade, plano, TUSS no item, texto legado
+  sincronizado); elegibilidade/autorização manuais (sem API fica
+  manual mesmo pedindo API, alerta de vencimento); elegibilidade/
+  autorização via API com mock (criar, consultar status, erro 500
+  registrado, sem rede); guia do orçamento autorizado + XML
+  bem-formado relido com ElementTree conferindo campos
+  obrigatórios (transação, ANS, guias prestador/operadora,
+  carteirinha, beneficiário, prestador, CNES, CRO, TUSS, total,
+  lote, hash); validação pré-envio pegando cada erro (sem
+  autorização, autorização vencida, código fora da tabela, valor
+  divergente, carteirinha ausente, carteirinha vencida, prazo de
+  envio vencido, CNES/CRO não configurados); lote (criar, enviar
+  antes de fechar barrado, fechar, XML do lote, enviar com
+  protocolo, retorno CSV com baixa parcial + glosa, reimportação
+  sem duplicar, parse do retorno XML); lote com guia inválida não
+  fecha; recebimento manual com teto e baixa vinculada ao
+  orçamento; glosa + recurso + prazo/alerta + deferido recuperando
+  e baixando; perfis 403 (recepção sem cadastro/baixa/glosa/
+  importação, dentista sem convênio, prontuário restrito);
+  exportação com os 9 CSVs novos; XML unidade (escape, lote >100
+  recusado).
+- Suíte completa: **48 → 61 testes, todos passando**.
+- Smoke HTTP via test client: **30/30 rotas** (críticas existentes:
+  saúde, login, dashboard, pacientes, prontuário, agenda,
+  orçamentos, financeiro, estoque, WhatsApp, usuários, minha conta,
+  auditoria, exportar, Pix, conciliação, NFS-e, assinaturas; novas:
+  operadoras, detalhe/tabela, autorizações, guias, guia pré-preenchida
+  do orçamento, detalhe/validação da guia, XML da guia, lotes,
+  detalhe do lote, XML do lote, glosas).
+- Servidor real (`python app.py`, SQLite temporário): `/saude` 200,
+  `/login` 200, `/convenios` sem login → 302 para login.
+- Migração: banco antigo simulado (pacientes/orçamentos/itens/
+  agenda sem as colunas novas, com dado) subiu **duas vezes**, criou
+  as 9 tabelas `insurance_*` e as colunas novas, preservando o
+  paciente e o convênio em texto livre.
+
+### Bugs achados/corrigidos
+
+- Nenhum bug pré-existente nos fluxos antigos: a suíte dos Blocos
+  1–2 seguiu verde sem ajustes nos testes antigos.
+- Durante o bloco: relações novas (`items`/`guides`/`procedures`/
+  `glosas`/`appeals`, e `Budget.items`) passaram a `lazy="selectin"`
+  depois que os testes expuseram `DetachedInstanceError` ao ler
+  itens/total fora da sessão — também evita N+1 nas telas de
+  lote/guia. Um typo de variável (`INSURANCE_PROVIDER_CB OS`) foi
+  pego e corrigido antes de qualquer teste rodar sobre ele.
+
+### Decisões
+
+- Tudo no `app.py` monolítico e só stdlib (ElementTree/csv/hashlib),
+  sem dependência nova, seguindo os blocos anteriores.
+- XML TISS **sintetizado e honesto**: estrutura do padrão ANS com
+  versão configurável e validação interna de bem-formado/campos,
+  sem afirmar conformidade com XSD de operadora nenhuma — a
+  conferência com a operadora está no README e nas pendências.
+- Validação pré-envio barra fechamento/envio, mas o download do XML
+  de rascunho continua permitido (para conferir o arquivo); o erro
+  aparece na tela da guia e do lote.
+- Baixa do convênio reutiliza `Payment` (forma "Convênio") em vez
+  de criar "contas a receber" paralelo: guia parcial/paga e saldo do
+  orçamento ficam consistentes com Pix/conciliação/NFS-e.
+- Retorno em formato simplificado documentado (CSV/XML) em vez de
+  fingir parser de demonstrativo TISS completo de cada operadora;
+  reimportação idempotente por valor já recebido + glosa idêntica
+  no mesmo dia.
+- Recepção opera o fluxo (elegibilidade/autorização/guia/lote), mas
+  dinheiro e cadastro-mestre (operadora/tabela/baixa/glosa) ficam
+  com admin/financeiro, como no Bloco 2.
+
+### Limitações
+
+- XML não validado contra XSD/portal de operadora real; códigos de
+  domínio (tipo de atendimento/faturamento = 1, tabela 22, CBOS
+  padrão) e campos condicionais (situação inicial/odontograma,
+  anexos, guia principal) precisam de conferência por operadora.
+  O envio em si é pelo portal/API da operadora; o sistema gera o
+  arquivo e registra protocolo/retorno.
+- API de elegibilidade/autorização é contrato genérico documentado,
+  testado só com mock; webservice TISS real (certificado, SOAP)
+  exigiria adaptador por operadora.
+- Tabela TUSS é manual/importada: sem download de tabela oficial,
+  reajuste automático ou conferência de vigência do código na data
+  do atendimento além da tabela cadastrada.
+- Retorno simplificado não lê demonstrativo TISS completo
+  (demonstrativoOdontologia) nem arquivo de glosa proprietário;
+  recurso é controle interno — o envio do recurso é pelo canal da
+  operadora.
+- Alertas são visuais (menu/telas); não há e-mail/WhatsApp de
+  vencimento nem tarefa agendada neste bloco.
+
+### Pendências de Guilherme
+
+1. **Operadoras reais**: quais convênios a Loddi atende hoje, com
+   registro ANS, código do prestador (clínica) em cada contrato,
+   prazos (autorização/envio/recurso), exigência de autorização
+   prévia, carências e documentos exigidos — para cadastrar em
+   **Convênios** (ou passar a lista para cadastro).
+2. **Tabelas de procedimentos**: tabela vigente de cada operadora
+   (código TUSS × valor, idealmente em planilha/CSV para importar)
+   e a data do próximo reajuste.
+3. **Dados do prestador para o XML**: CNES da clínica
+   (`CLINIC_CNES`), CNPJ (`CLINIC_CNPJ`), nome/CRO/UF do
+   profissional executante (`INSURANCE_PROVIDER_NAME/CRO/CRO_UF`) —
+   preencher no `.env` do servidor; sem CNES/CRO a validação barra
+   a guia.
+4. **Portal/credenciais por operadora**: acesso ao portal de cada
+   operadora para envio do XML e download do demonstrativo de
+   retorno; confirmar com cada uma a versão TISS aceita
+   (`TISS_VERSION`), se aceita lote XML ou só digitação no portal, e
+   validar um XML de teste gerado pelo sistema antes do primeiro
+   faturamento real. Se houver API/agregador de
+   elegibilidade/autorização, credenciais vão em
+   `INSURANCE_API_URL/TOKEN` (só no `.env`), conferindo o contrato
+   genérico do README antes de contratar.
+5. **Carteirinhas dos pacientes atuais**: número, validade e plano
+   dos pacientes de convênio já cadastrados (o texto livre antigo
+   continua, mas a validação usa carteirinha/validade e o vínculo
+   com a operadora cadastrada).

@@ -1,0 +1,82 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Guia {{ guide.guide_number }} — {{ guide.patient.name }}</h1>
+<p><a href="{{ url_for('insurance_guides') }}">← guias</a> · <a href="{{ url_for('insurance_batches') }}">lotes</a> · <a href="{{ url_for('insurance_glosas') }}">glosas</a></p>
+<section class="cartao">
+  <p>Operadora: <strong>{{ guide.operator.name }}</strong> (ANS {{ guide.operator.ans_registry or '—' }}) ·
+  carteirinha {{ guide.patient.insurer_card or '—' }}{% if guide.patient.insurer_card_expiry %} válida até {{ guide.patient.insurer_card_expiry.strftime('%d/%m/%Y') }}{% endif %} ·
+  atendimento {{ guide.service_date.strftime('%d/%m/%Y') if guide.service_date else '' }} ·
+  <span class="status {{ 'aprovado' if guide.status in ['pronta','paga'] else 'recusado' if guide.status in ['glosada','cancelada','erro'] else '' }}">{{ guide.status }}</span>
+  {% if guide.budget %}· orçamento <a href="{{ url_for('budget_detail', bid=guide.budget_id) }}">#{{ guide.budget_id }}</a>{% endif %}
+  {% if guide.authorization %}· autorização guia/senha {{ guide.authorization.guide_number or '—' }} ({{ guide.authorization.display_status }}){% endif %}
+  {% if guide.batch %}· lote <a href="{{ url_for('insurance_batch_detail', bid=guide.batch_id) }}">{{ guide.batch.number }}</a>{% endif %}
+  {% if guide.protocol %}· protocolo {{ guide.protocol }}{% endif %}
+  {% if guide.submission_deadline %}· prazo de envio {{ guide.submission_deadline.strftime('%d/%m/%Y') }}{% endif %}
+  </p>
+  {% if errors %}
+  <div class="alerta erro"><strong>Validação pré-envio — corrija antes de fechar lote/enviar:</strong>
+  {% for e in errors %}<br>• {{ e }}{% endfor %}</div>
+  {% else %}
+  <div class="alerta ok">Validação pré-envio sem erros: guia pronta para lote/envio.</div>
+  {% endif %}
+  <table><tr><th>TUSS</th><th>Procedimento</th><th>Dente/face</th><th>Qtd</th><th>Unit.</th><th>Subtotal</th><th></th></tr>
+  {% for i in guide.items %}
+  <tr><td>{{ i.tuss_code }}</td><td>{{ i.description }}</td><td>{{ i.tooth }}{% if i.face %}/{{ i.face }}{% endif %}</td>
+  <td>{{ i.qty }}</td><td>{{ fmt_money(i.unit_cents) }}</td><td>{{ fmt_money(i.total_cents) }}</td>
+  <td>{% if guide.status in ['rascunho','pronta'] %}
+    <form class="inline" method="post" action="{{ url_for('insurance_guide_item_remove', gid=guide.id, iid=i.id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">remover</button></form>{% endif %}</td></tr>
+  {% endfor %}
+  <tr><th colspan="5">Total</th><th>{{ fmt_money(guide.total_cents) }}</th><th></th></tr>
+  <tr><td colspan="5">Recebido do convênio</td><td>{{ fmt_money(guide.received_cents) }}</td><td></td></tr>
+  </table>
+  {% if guide.status in ['rascunho','pronta'] %}
+  <form method="post" action="{{ url_for('insurance_guide_item_new', gid=guide.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>TUSS <input name="tuss_code"></label>
+      <label>Procedimento <input name="description" placeholder="da tabela se vazio"></label>
+      <label>Dente <input name="tooth"></label>
+      <label>Face <input name="face"></label>
+      <label>Qtd <input name="qty" type="number" value="1" min="1"></label>
+      <label>Valor unit. (R$) <input name="value" placeholder="da tabela" inputmode="decimal"></label>
+    </div>
+    <button type="submit">Adicionar procedimento</button>
+  </form>
+  {% endif %}
+  <p>
+    <form class="inline" method="post" action="{{ url_for('insurance_guide_validate', gid=guide.id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button class="primario" type="submit">Validar pré-envio</button></form>
+    <a class="botao" href="{{ url_for('insurance_guide_xml', gid=guide.id) }}">Baixar XML TISS desta guia</a>
+    <button onclick="window.print()">Imprimir</button>
+  </p>
+</section>
+{% if user.role in ['admin','financeiro'] %}
+<section class="cartao">
+  <h2>Recebimento do convênio (baixa no financeiro)</h2>
+  <form method="post" action="{{ url_for('insurance_guide_payment', gid=guide.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Valor recebido (R$) <input name="amount" inputmode="decimal" placeholder="saldo: {{ fmt_money(guide.total_cents - guide.received_cents) }}"></label>
+      <label>Data <input name="paid_at" type="date" value="{{ today.isoformat() }}"></label>
+      <label>Protocolo/demonstrativo <input name="protocol"></label>
+    </div>
+    <button class="primario" type="submit">Baixar recebimento</button>
+    <span class="mutado">Cria recebimento “Convênio” vinculado ao orçamento da guia.</span>
+  </form>
+</section>
+{% endif %}
+{% if guide.glosas %}
+<section class="cartao">
+  <h2>Glosas desta guia</h2>
+  <table><tr><th>Valor</th><th>Motivo (cód. ANS)</th><th>Notificada</th><th>Prazo recurso</th><th>Status</th></tr>
+  {% for g in guide.glosas %}<tr><td>{{ fmt_money(g.amount_cents) }}</td>
+  <td>{{ g.reason_code }} {{ g.reason_description }}</td>
+  <td>{{ g.notified_at.strftime('%d/%m/%Y') }}</td>
+  <td>{{ g.appeal_deadline.strftime('%d/%m/%Y') if g.appeal_deadline else '' }}</td>
+  <td>{{ g.status }}</td></tr>{% endfor %}</table>
+  <p><a href="{{ url_for('insurance_glosas') }}">Gerenciar glosas e recursos</a></p>
+</section>
+{% endif %}
+{% endblock %}

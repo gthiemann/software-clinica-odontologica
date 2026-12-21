@@ -1,0 +1,56 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Convênios — operadoras</h1>
+<p>
+  <a class="botao" href="{{ url_for('insurance_authorizations') }}">Elegibilidade e autorizações</a>
+  <a class="botao" href="{{ url_for('insurance_guides') }}">Guias GTO/TISS</a>
+  <a class="botao" href="{{ url_for('insurance_batches') }}">Lotes</a>
+  <a class="botao" href="{{ url_for('insurance_glosas') }}">Glosas e recursos</a>
+</p>
+{% if api_configured %}<p class="mutado">API de convênio configurada (<code>INSURANCE_API_URL/TOKEN</code>): elegibilidade/autorização podem ser consultadas pela API; o registro manual continua disponível.</p>
+{% else %}<div class="alerta erro">Sem API de convênio configurada (<code>INSURANCE_API_URL/TOKEN</code> no .env): elegibilidade e autorização são feitas no portal/telefone da operadora e <strong>registradas manualmente</strong> aqui — nada é inventado.</div>{% endif %}
+{% if auth_alerts or glosa_alerts %}
+<div class="alerta erro"><strong>Alertas (próximos {{ alert_days }} dias ou vencidos):</strong>
+{% for a in auth_alerts %}<br>Autorização de {{ a.patient.name }} ({{ a.operator.name }}) vence em {{ a.valid_until.strftime('%d/%m/%Y') }}.{% endfor %}
+{% for g in glosa_alerts %}<br>Prazo de recurso da glosa da guia {{ g.guide.guide_number }} até {{ g.appeal_deadline.strftime('%d/%m/%Y') }} ({{ fmt_money(g.amount_cents) }}).{% endfor %}
+</div>{% endif %}
+{% if user.role in ['admin','financeiro'] %}
+<section class="cartao">
+  <h2>Nova operadora</h2>
+  <form method="post">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="active" value="1">
+    <div class="linha">
+      <label>Nome* <input name="name" required placeholder="Ex.: OdontoPrev"></label>
+      <label>Registro ANS <input name="ans_registry" inputmode="numeric" placeholder="6 dígitos"></label>
+      <label>Código do prestador na operadora <input name="provider_code" placeholder="código da clínica no contrato"></label>
+      <label>Portal da operadora <input name="portal_url" placeholder="https://…"></label>
+    </div>
+    <div class="linha">
+      <label>Validade da autorização (dias) <input name="auth_deadline_days" type="number" value="30" min="0"></label>
+      <label>Prazo de envio da guia (dias após atendimento) <input name="submission_deadline_days" type="number" value="30" min="0"></label>
+      <label>Prazo de recurso de glosa (dias) <input name="appeal_deadline_days" type="number" value="30" min="0"></label>
+      <label><input type="checkbox" name="requires_prior_auth" value="1" checked style="width:auto"> Exige autorização prévia</label>
+    </div>
+    <label>Carências / observações <input name="waiting_period_notes" placeholder="Ex.: prótese 180 dias; urgência sem carência…"></label>
+    <label>Documentos exigidos <input name="required_documents" placeholder="Ex.: radiografia inicial, foto, laudo…"></label>
+    <label>Observações <input name="notes"></label>
+    <button class="primario" type="submit">Cadastrar operadora</button>
+  </form>
+</section>
+{% endif %}
+<section class="cartao">
+{% if operators %}
+<table><tr><th>Operadora</th><th>ANS</th><th>Autorização prévia</th><th>Prazos (aut./envio/recurso)</th><th>Tabela TUSS</th><th></th></tr>
+{% for o in operators %}
+<tr><td>{{ o.name }}{% if not o.active %} <span class="status recusado">inativa</span>{% endif %}
+{% if o.portal_url %}<br><a href="{{ o.portal_url }}" target="_blank" rel="noopener">portal</a>{% endif %}</td>
+<td>{{ o.ans_registry or '—' }}</td>
+<td>{{ 'exige' if o.requires_prior_auth else 'não exige' }}</td>
+<td>{{ o.auth_deadline_days }}/{{ o.submission_deadline_days }}/{{ o.appeal_deadline_days }} dias</td>
+<td>{{ o.procedures|selectattr('active')|list|length }} procedimento(s)</td>
+<td><a href="{{ url_for('insurance_operator_detail', oid=o.id) }}">abrir / tabela</a></td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhuma operadora cadastrada ainda. Cadastre a primeira acima e depois a tabela de procedimentos dela.</p>{% endif %}
+</section>
+{% endblock %}

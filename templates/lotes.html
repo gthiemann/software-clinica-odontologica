@@ -1,0 +1,39 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Convênios — lotes de guias</h1>
+<p><a class="botao" href="{{ url_for('insurance_operators') }}">Operadoras</a>
+<a class="botao" href="{{ url_for('insurance_authorizations') }}">Autorizações</a>
+<a class="botao" href="{{ url_for('insurance_guides') }}">Guias</a>
+<a class="botao" href="{{ url_for('insurance_glosas') }}">Glosas</a></p>
+<section class="cartao">
+  <h2>Novo lote</h2>
+  <p class="mutado">Um lote TISS leva até 100 guias do mesmo tipo e da mesma operadora. O fechamento roda a validação pré-envio em todas as guias.</p>
+  <form method="post" action="{{ url_for('insurance_batch_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Operadora <select name="operator_id" required><option value="">— selecione —</option>
+      {% for o in operators %}<option value="{{ o.id }}">{{ o.name }}</option>{% endfor %}</select></label>
+    {% if free_guides %}
+    <table><tr><th></th><th>Guia</th><th>Paciente</th><th>Operadora</th><th>Total</th><th>Status</th></tr>
+    {% for g in free_guides %}
+    <tr><td><input type="checkbox" name="guide_ids" value="{{ g.id }}" style="width:auto"></td>
+    <td>{{ g.guide_number }}</td><td>{{ g.patient.name }}</td><td>{{ g.operator.name }}</td>
+    <td>{{ fmt_money(g.total_cents) }}</td><td>{{ g.status }}</td></tr>
+    {% endfor %}</table>
+    {% else %}<p>Nenhuma guia livre (rascunho/pronta sem lote). <a href="{{ url_for('insurance_guides') }}">Crie uma guia primeiro</a>.</p>{% endif %}
+    <label>Observações <input name="notes"></label>
+    <button class="primario" type="submit">Criar lote</button>
+  </form>
+</section>
+<section class="cartao">
+{% if batches %}
+<table><tr><th>Lote</th><th>Operadora</th><th>Guias</th><th>Total</th><th>Status</th><th>Protocolo</th><th></th></tr>
+{% for b in batches %}
+<tr><td>{{ b.number }}</td><td>{{ b.operator.name }}</td><td>{{ b.guides|length }}</td>
+<td>{{ fmt_money(b.total_cents) }}</td>
+<td><span class="status {{ 'aprovado' if b.status in ['fechado','enviado','retornado'] else '' }}">{{ b.status }}</span></td>
+<td>{{ b.protocol }}</td>
+<td><a href="{{ url_for('insurance_batch_detail', bid=b.id) }}">abrir</a></td></tr>
+{% endfor %}</table>
+{% else %}<p>Nenhum lote ainda.</p>{% endif %}
+</section>
+{% endblock %}

@@ -17,6 +17,7 @@ import struct
 import time
 import unicodedata
 import urllib.error
+import xml.etree.ElementTree as ET
 import urllib.request
 import zipfile
 from urllib.parse import quote
@@ -95,6 +96,12 @@ class Patient(Base):
     payer_type: Mapped[str] = mapped_column(String(20), default="particular")
     insurer: Mapped[str] = mapped_column(String(120), default="")
     insurer_card: Mapped[str] = mapped_column(String(60), default="")
+    # Bloco 3: vínculo com a operadora cadastrada (o texto `insurer`
+    # continua como exibição/legado e é sincronizado com o nome dela).
+    insurer_operator_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_operators.id"), nullable=True)
+    insurer_card_expiry: Mapped[date] = mapped_column(Date, nullable=True)
+    insurer_plan: Mapped[str] = mapped_column(String(120), default="")
     alerts: Mapped[str] = mapped_column(Text, default="")
     anamnesis: Mapped[str] = mapped_column(Text, default="")
     anamnesis_updated_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
@@ -106,6 +113,7 @@ class Patient(Base):
     evolutions = relationship("Evolution", back_populates="patient")
     budgets = relationship("Budget", back_populates="patient")
     payments = relationship("Payment", back_populates="patient")
+    insurer_operator = relationship("InsuranceOperator")
 
 
 class Appointment(Base):
@@ -120,8 +128,11 @@ class Appointment(Base):
     notes: Mapped[str] = mapped_column(Text, default="")
     confirmation_sent_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
     confirmation_channel: Mapped[str] = mapped_column(String(20), default="")
+    insurer_operator_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_operators.id"), nullable=True)
     patient = relationship("Patient", back_populates="appointments")
     dentist = relationship("User")
+    insurer_operator = relationship("InsuranceOperator")
     @property
     def ends_at(self):
         return self.starts_at + timedelta(minutes=self.duration_min or 30)
@@ -144,12 +155,15 @@ class Budget(Base):
     __tablename__ = "budgets"
     id: Mapped[int] = mapped_column(primary_key=True)
     patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"))
+    insurer_operator_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_operators.id"), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="rascunho")
     notes: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
     patient = relationship("Patient", back_populates="budgets")
+    insurer_operator = relationship("InsuranceOperator")
     items = relationship("BudgetItem", back_populates="budget",
-                         cascade="all, delete-orphan")
+                         cascade="all, delete-orphan", lazy="selectin")
     @property
     def total_cents(self):
         return sum(i.qty * i.unit_cents for i in self.items)
@@ -160,6 +174,8 @@ class BudgetItem(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     budget_id: Mapped[int] = mapped_column(ForeignKey("budgets.id"))
     description: Mapped[str] = mapped_column(String(200))
+    # Código TUSS do procedimento (Bloco 3): usado ao gerar a guia.
+    tuss_code: Mapped[str] = mapped_column(String(20), default="")
     tooth: Mapped[str] = mapped_column(String(20), default="")
     qty: Mapped[int] = mapped_column(Integer, default=1)
     unit_cents: Mapped[int] = mapped_column(Integer, default=0)
@@ -520,6 +536,614 @@ class SignableDocument(Base):
     @property
     def display_status(self):
         return "expirado" if self.expired else self.status
+
+# ---------------- Bloco 3: convênio sem glosa evitável ----------------
+ELIGIBILITY_RESULTS = ["elegivel", "inelegivel", "erro"]
+AUTHORIZATION_STATUS = ["solicitada", "autorizada", "negada", "vencida",
+                        "cancelada", "erro"]
+GUIDE_STATUS = ["rascunho", "pronta", "enviada", "paga", "parcial",
+                "glosada", "cancelada", "erro"]
+BATCH_STATUS = ["aberto", "fechado", "enviado", "retornado", "erro"]
+GLOSA_STATUS = ["aberta", "em_recurso", "deferida", "indeferida",
+                "encerrada"]
+APPEAL_STATUS = ["rascunho", "enviado", "deferido", "indeferido"]
+# Teto do lote TISS: até 100 guias do mesmo tipo por lote (ANS).
+TISS_BATCH_MAX_GUIDES = 100
+
+
+class InsuranceOperator(Base):
+    """Operadora de convênio cadastrada, com prazos e regras.
+
+    Os prazos (dias) alimentam a validação pré-envio e os alertas:
+    autorização (validade padrão), envio da guia após o atendimento
+    e recurso de glosa após a notificação.
+    """
+    __tablename__ = "insurance_operators"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(160), index=True)
+    ans_registry: Mapped[str] = mapped_column(String(20), default="")
+    # Código do prestador (a clínica) nesta operadora — vai no XML.
+    provider_code: Mapped[str] = mapped_column(String(40), default="")
+    requires_prior_auth: Mapped[bool] = mapped_column(Boolean,
+                                                      default=True)
+    auth_deadline_days: Mapped[int] = mapped_column(Integer, default=30)
+    submission_deadline_days: Mapped[int] = mapped_column(Integer,
+                                                          default=30)
+    appeal_deadline_days: Mapped[int] = mapped_column(Integer, default=30)
+    waiting_period_notes: Mapped[str] = mapped_column(Text, default="")
+    required_documents: Mapped[str] = mapped_column(Text, default="")
+    portal_url: Mapped[str] = mapped_column(String(500), default="")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now,
+                                                 onupdate=_now)
+    procedures = relationship("InsuranceProcedure",
+                              back_populates="operator",
+                              cascade="all, delete-orphan",
+                              lazy="selectin",
+                              order_by="InsuranceProcedure.tuss_code")
+
+
+class InsuranceProcedure(Base):
+    """Item da tabela de procedimentos da operadora (TUSS + valor)."""
+    __tablename__ = "insurance_procedures"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    operator_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_operators.id"), index=True)
+    tuss_code: Mapped[str] = mapped_column(String(20), index=True)
+    description: Mapped[str] = mapped_column(String(255), default="")
+    value_cents: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now,
+                                                 onupdate=_now)
+    operator = relationship("InsuranceOperator",
+                            back_populates="procedures")
+
+
+class EligibilityCheck(Base):
+    """Verificação de elegibilidade registrada (manual ou via API)."""
+    __tablename__ = "insurance_eligibility_checks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    operator_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_operators.id"), index=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"),
+                                            index=True)
+    result: Mapped[str] = mapped_column(String(20), default="elegivel")
+    protocol: Mapped[str] = mapped_column(String(80), default="")
+    source: Mapped[str] = mapped_column(String(20), default="manual")
+    details: Mapped[str] = mapped_column(Text, default="")
+    checked_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    operator = relationship("InsuranceOperator")
+    patient = relationship("Patient")
+
+
+class AuthorizationRequest(Base):
+    """Solicitação de autorização prévia (manual registrada ou API)."""
+    __tablename__ = "insurance_authorizations"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    operator_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_operators.id"), index=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"),
+                                            index=True)
+    budget_id: Mapped[int] = mapped_column(ForeignKey("budgets.id"),
+                                           nullable=True)
+    appointment_id: Mapped[int] = mapped_column(
+        ForeignKey("appointments.id"), nullable=True)
+    tuss_code: Mapped[str] = mapped_column(String(20), default="")
+    description: Mapped[str] = mapped_column(String(255), default="")
+    qty: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(20), default="solicitada",
+                                        index=True)
+    guide_number: Mapped[str] = mapped_column(String(60), default="")
+    protocol: Mapped[str] = mapped_column(String(80), default="")
+    source: Mapped[str] = mapped_column(String(20), default="manual")
+    provider_id: Mapped[str] = mapped_column(String(120), default="",
+                                             index=True)
+    requested_at: Mapped[date] = mapped_column(Date, default=date.today)
+    valid_until: Mapped[date] = mapped_column(Date, nullable=True)
+    error_message: Mapped[str] = mapped_column(Text, default="")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now,
+                                                 onupdate=_now)
+    operator = relationship("InsuranceOperator")
+    patient = relationship("Patient")
+    budget = relationship("Budget")
+    appointment = relationship("Appointment")
+
+    @property
+    def display_status(self):
+        if (self.status == "autorizada" and self.valid_until
+                and self.valid_until < date.today()):
+            return "vencida"
+        return self.status
+
+    def expiring_in(self, days):
+        return bool(self.display_status == "autorizada"
+                    and self.valid_until
+                    and date.today() <= self.valid_until
+                    <= date.today() + timedelta(days=days))
+
+
+class InsuranceBatch(Base):
+    """Lote de guias TISS (um tipo de guia, até 100 por lote)."""
+    __tablename__ = "insurance_batches"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    operator_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_operators.id"), index=True)
+    number: Mapped[str] = mapped_column(String(40), unique=True,
+                                        index=True)
+    status: Mapped[str] = mapped_column(String(20), default="aberto",
+                                        index=True)
+    protocol: Mapped[str] = mapped_column(String(80), default="")
+    submitted_at: Mapped[date] = mapped_column(Date, nullable=True)
+    returned_at: Mapped[date] = mapped_column(Date, nullable=True)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now,
+                                                 onupdate=_now)
+    operator = relationship("InsuranceOperator")
+    guides = relationship("InsuranceGuide", back_populates="batch",
+                          lazy="selectin")
+
+    @property
+    def total_cents(self):
+        return sum(g.total_cents for g in self.guides)
+
+
+class InsuranceGuide(Base):
+    """Guia de tratamento odontológico (GTO/TISS) a faturar.
+
+    Nasce de orçamento/atendimento autorizado (ou manual), passa
+    pela validação pré-envio, entra num lote, é enviada (XML ou
+    portal) e a baixa do recebimento cria um Payment "Convênio"
+    vinculado ao orçamento.
+    """
+    __tablename__ = "insurance_guides"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    operator_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_operators.id"), index=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"),
+                                            index=True)
+    budget_id: Mapped[int] = mapped_column(ForeignKey("budgets.id"),
+                                           nullable=True)
+    appointment_id: Mapped[int] = mapped_column(
+        ForeignKey("appointments.id"), nullable=True)
+    authorization_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_authorizations.id"), nullable=True)
+    batch_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_batches.id"), nullable=True, index=True)
+    payment_id: Mapped[int] = mapped_column(ForeignKey("payments.id"),
+                                            nullable=True)
+    guide_number: Mapped[str] = mapped_column(String(60), unique=True,
+                                              index=True)
+    status: Mapped[str] = mapped_column(String(20), default="rascunho",
+                                        index=True)
+    service_date: Mapped[date] = mapped_column(Date, default=date.today)
+    received_cents: Mapped[int] = mapped_column(Integer, default=0)
+    protocol: Mapped[str] = mapped_column(String(80), default="")
+    submitted_at: Mapped[date] = mapped_column(Date, nullable=True)
+    returned_at: Mapped[date] = mapped_column(Date, nullable=True)
+    return_status: Mapped[str] = mapped_column(String(60), default="")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now,
+                                                 onupdate=_now)
+    operator = relationship("InsuranceOperator")
+    patient = relationship("Patient")
+    budget = relationship("Budget")
+    appointment = relationship("Appointment")
+    authorization = relationship("AuthorizationRequest")
+    batch = relationship("InsuranceBatch", back_populates="guides")
+    payment = relationship("Payment")
+    items = relationship("InsuranceGuideItem", back_populates="guide",
+                         cascade="all, delete-orphan", lazy="selectin")
+    glosas = relationship("InsuranceGlosa", back_populates="guide",
+                          lazy="selectin")
+
+    @property
+    def total_cents(self):
+        return sum(i.qty * i.unit_cents for i in self.items)
+
+    @property
+    def submission_deadline(self):
+        if self.operator and self.service_date:
+            return self.service_date + timedelta(
+                days=self.operator.submission_deadline_days or 0)
+        return None
+
+
+class InsuranceGuideItem(Base):
+    __tablename__ = "insurance_guide_items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    guide_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_guides.id"), index=True)
+    tuss_code: Mapped[str] = mapped_column(String(20), default="")
+    description: Mapped[str] = mapped_column(String(255), default="")
+    tooth: Mapped[str] = mapped_column(String(20), default="")
+    face: Mapped[str] = mapped_column(String(20), default="")
+    qty: Mapped[int] = mapped_column(Integer, default=1)
+    unit_cents: Mapped[int] = mapped_column(Integer, default=0)
+    guide = relationship("InsuranceGuide", back_populates="items")
+
+    @property
+    def total_cents(self):
+        return self.qty * self.unit_cents
+
+
+class InsuranceGlosa(Base):
+    """Glosa apontada pela operadora, com prazo de recurso e alerta."""
+    __tablename__ = "insurance_glosas"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    guide_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_guides.id"), index=True)
+    amount_cents: Mapped[int] = mapped_column(Integer, default=0)
+    reason_code: Mapped[str] = mapped_column(String(20), default="")
+    reason_description: Mapped[str] = mapped_column(String(500),
+                                                    default="")
+    notified_at: Mapped[date] = mapped_column(Date, default=date.today)
+    appeal_deadline: Mapped[date] = mapped_column(Date, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="aberta",
+                                        index=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now,
+                                                 onupdate=_now)
+    guide = relationship("InsuranceGuide", back_populates="glosas")
+    appeals = relationship("InsuranceAppeal", back_populates="glosa",
+                           cascade="all, delete-orphan",
+                           lazy="selectin")
+
+    @property
+    def appeal_overdue(self):
+        return bool(self.status in ("aberta", "em_recurso")
+                    and self.appeal_deadline
+                    and self.appeal_deadline < date.today())
+
+    def appeal_due_in(self, days):
+        return bool(self.status in ("aberta", "em_recurso")
+                    and self.appeal_deadline
+                    and date.today() <= self.appeal_deadline
+                    <= date.today() + timedelta(days=days))
+
+
+class InsuranceAppeal(Base):
+    """Recurso contra uma glosa (texto, envio e resultado)."""
+    __tablename__ = "insurance_appeals"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    glosa_id: Mapped[int] = mapped_column(
+        ForeignKey("insurance_glosas.id"), index=True)
+    text: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(20), default="rascunho",
+                                        index=True)
+    protocol: Mapped[str] = mapped_column(String(80), default="")
+    sent_at: Mapped[date] = mapped_column(Date, nullable=True)
+    result: Mapped[str] = mapped_column(String(500), default="")
+    result_at: Mapped[date] = mapped_column(Date, nullable=True)
+    recovered_cents: Mapped[int] = mapped_column(Integer, default=0)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now,
+                                                 onupdate=_now)
+    glosa = relationship("InsuranceGlosa", back_populates="appeals")
+
+
+def _tiss_money(cents):
+    return f"{int(cents or 0) / 100:.2f}"
+
+
+def validate_insurance_guide(guide, table_by_code, provider=None,
+                             today=None):
+    """Validação pré-envio: erros acionáveis (lista de textos pt-BR).
+
+    table_by_code: {codigo_tuss: InsuranceProcedure ativo da
+    operadora}. provider: dict com dados do prestador (cnes/cro)
+    vindos do env; quando informado, falta de dado obrigatório do
+    XML também é erro. Lista vazia = pronta para enviar.
+    """
+    today = today or date.today()
+    errors = []
+    op = guide.operator
+    patient = guide.patient
+    if not op:
+        errors.append("Guia sem operadora: selecione a operadora.")
+    elif not op.active:
+        errors.append(f"Operadora {op.name} está inativa: reative o "
+                      "cadastro ou troque a operadora da guia.")
+    if op and not (op.ans_registry or "").strip():
+        errors.append(f"Operadora {op.name} sem registro ANS: "
+                      "preencha em Convênios → operadora.")
+    if op and not (op.provider_code or "").strip():
+        errors.append("Código do prestador nesta operadora não "
+                      "cadastrado: preencha em Convênios → operadora "
+                      "(é o código da clínica no contrato).")
+    if not patient:
+        errors.append("Guia sem paciente/beneficiário.")
+    else:
+        if not (patient.insurer_card or "").strip():
+            errors.append(f"Carteirinha ausente para {patient.name}: "
+                          "cadastre o número da carteirinha no "
+                          "paciente antes de enviar.")
+        if (patient.insurer_card_expiry
+                and patient.insurer_card_expiry < today):
+            errors.append(
+                "Carteirinha vencida em "
+                f"{patient.insurer_card_expiry:%d/%m/%Y}: peça a "
+                "carteirinha atualizada ao paciente e atualize o "
+                "cadastro.")
+        if (op and patient.insurer_operator_id
+                and patient.insurer_operator_id != op.id):
+            errors.append("Paciente vinculado a outra operadora no "
+                          "cadastro: confira se a guia é da operadora "
+                          "certa.")
+    auth = guide.authorization
+    if op and op.requires_prior_auth:
+        if not auth:
+            errors.append("Sem autorização prévia: esta operadora "
+                          "exige autorização — solicite em Convênios "
+                          "→ Autorizações e vincule à guia.")
+        elif auth.display_status != "autorizada":
+            errors.append(
+                f"Autorização vinculada está '{auth.display_status}'"
+                + (f" (validade {auth.valid_until:%d/%m/%Y})"
+                   if auth.valid_until else "")
+                + ": só envie com autorização vigente; solicite "
+                  "nova autorização se venceu/foi negada.")
+        elif not (auth.guide_number or "").strip():
+            errors.append("Autorização sem número da guia/senha da "
+                          "operadora: registre o número antes de "
+                          "enviar.")
+    if auth and op and auth.operator_id != op.id:
+        errors.append("Autorização vinculada é de outra operadora.")
+    if auth and patient and auth.patient_id != patient.id:
+        errors.append("Autorização vinculada é de outro paciente.")
+    if not guide.items:
+        errors.append("Guia sem procedimentos: adicione ao menos um "
+                      "item TUSS.")
+    for item in guide.items:
+        code = (item.tuss_code or "").strip()
+        label = item.description or code or "item"
+        if not code:
+            errors.append(f"Procedimento '{label}' sem código TUSS: "
+                          "informe o código da tabela da operadora.")
+            continue
+        table_item = (table_by_code or {}).get(code)
+        if table_item is None:
+            errors.append(
+                f"Código TUSS {code} fora da tabela da operadora: "
+                "cadastre o procedimento na tabela (Convênios → "
+                "operadora) ou corrija o código da guia.")
+        elif item.unit_cents != table_item.value_cents:
+            errors.append(
+                f"Valor divergente no TUSS {code}: guia "
+                f"{fmt_money(item.unit_cents)} × tabela "
+                f"{fmt_money(table_item.value_cents)} — ajuste a "
+                "guia ou atualize a tabela se houve reajuste.")
+        if item.qty <= 0:
+            errors.append(f"Quantidade inválida no TUSS {code}.")
+    if guide.service_date and guide.service_date > today:
+        errors.append("Data do atendimento no futuro: corrija a data "
+                      "de realização antes de enviar.")
+    deadline = guide.submission_deadline
+    if deadline and today > deadline and guide.status not in (
+            "enviada", "paga", "parcial", "glosada"):
+        errors.append(
+            f"Prazo de envio vencido em {deadline:%d/%m/%Y} "
+            f"(atendimento {guide.service_date:%d/%m/%Y} + "
+            f"{op.submission_deadline_days} dias da operadora): "
+            "envie mesmo assim só se a operadora aceitar fora do "
+            "prazo, ou registre a perda.")
+    if provider is not None:
+        if not (provider.get("cnes") or "").strip():
+            errors.append("CNES da clínica não configurado "
+                          "(CLINIC_CNES no .env): obrigatório no "
+                          "XML TISS.")
+        if not (provider.get("cro") or "").strip():
+            errors.append("CRO do profissional executante não "
+                          "configurado (INSURANCE_PROVIDER_CRO no "
+                          ".env): obrigatório no XML TISS.")
+    return errors
+
+
+def build_tiss_xml(guides, batch_number, provider, seq=1, now=None):
+    """XML TISS odontológico (mensagemTISS/loteGuias/guiaOdontologia).
+
+    Estrutura sintetizada do padrão ANS (componente de comunicação):
+    cabeçalho da transação, lote com até 100 guias do mesmo tipo,
+    guiaOdontologia com cabeçalho, beneficiário, contratado
+    executante, profissional e procedimentos executados (TUSS,
+    dente/face, quantidade e valores), total e epílogo com hash
+    MD5 do corpo. A versão (Padrao) e os códigos de domínio devem
+    ser conferidos com a operadora/XSD vigente antes do 1º envio
+    real — cada operadora acorda a versão aceita.
+    provider: dict name/cnpj/cnes/cro/cro_uf/tiss_version.
+    """
+    now = now or datetime.now(LOCAL_TZ)
+    guides = list(guides)
+    if not guides:
+        raise ValueError("lote sem guias")
+    if len(guides) > TISS_BATCH_MAX_GUIDES:
+        raise ValueError(f"lote TISS aceita até "
+                         f"{TISS_BATCH_MAX_GUIDES} guias")
+    op = guides[0].operator
+    ns = "http://www.ans.gov.br/padroes/tiss/schemas"
+    ET.register_namespace("ans", ns)
+
+    def el(parent, tag, text_value=None):
+        node = ET.SubElement(parent, f"{{{ns}}}{tag}")
+        if text_value is not None:
+            node.text = str(text_value)
+        return node
+
+    root = ET.Element(f"{{{ns}}}mensagemTISS")
+    cab = el(root, "cabecalho")
+    ident = el(cab, "identificacaoTransacao")
+    el(ident, "tipoTransacao", "ENVIO_LOTE_GUIAS")
+    el(ident, "sequencialTransacao", seq)
+    el(ident, "dataRegistroTransacao", now.strftime("%Y-%m-%d"))
+    el(ident, "horaRegistroTransacao", now.strftime("%H:%M:%S"))
+    origem = el(cab, "origem")
+    prest = el(origem, "identificacaoPrestador")
+    if op and (op.provider_code or "").strip():
+        el(prest, "codigoPrestadorNaOperadora", op.provider_code)
+    elif (provider.get("cnpj") or "").strip():
+        el(prest, "CNPJ", re.sub(r"\D", "", provider["cnpj"]))
+    destino = el(cab, "destino")
+    el(destino, "registroANS", op.ans_registry if op else "")
+    el(cab, "Padrao", provider.get("tiss_version") or "4.03.00")
+
+    corpo = el(root, "prestadorParaOperadora")
+    lote = el(corpo, "loteGuias")
+    el(lote, "numeroLote", batch_number)
+    guias = el(lote, "guiasTISS")
+    for guide in guides:
+        g = el(guias, "guiaOdontologia")
+        cab_guia = el(g, "cabecalhoGuia")
+        el(cab_guia, "registroANS", op.ans_registry if op else "")
+        el(cab_guia, "numeroGuiaPrestador", guide.guide_number)
+        if guide.authorization and guide.authorization.guide_number:
+            el(g, "numeroGuiaOperadora",
+               guide.authorization.guide_number)
+            if guide.authorization.requested_at:
+                el(g, "dataAutorizacao",
+                   guide.authorization.requested_at.isoformat())
+        benef = el(g, "dadosBeneficiario")
+        el(benef, "numeroCarteira",
+           guide.patient.insurer_card if guide.patient else "")
+        el(benef, "nomeBeneficiario",
+           guide.patient.name if guide.patient else "")
+        if guide.patient and guide.patient.insurer_card_expiry:
+            el(benef, "dataValidadeCarteira",
+               guide.patient.insurer_card_expiry.isoformat())
+        contratado = el(g, "dadosContratadoExecutante")
+        if op and (op.provider_code or "").strip():
+            el(contratado, "codigoPrestadorNaOperadora",
+               op.provider_code)
+        el(contratado, "nomeContratado", provider.get("name") or "")
+        if (provider.get("cnes") or "").strip():
+            el(contratado, "CNES", provider["cnes"])
+        profissional = el(g, "dadosProfissionalExecutante")
+        el(profissional, "nomeProfissional",
+           provider.get("professional_name") or provider.get("name")
+           or "")
+        el(profissional, "conselhoProfissional", "CRO")
+        el(profissional, "numeroConselhoProfissional",
+           provider.get("cro") or "")
+        el(profissional, "UF", provider.get("cro_uf") or "")
+        el(profissional, "CBOS", provider.get("cbos") or "223208")
+        el(g, "tipoAtendimentoOdontologia", "1")
+        el(g, "tipoFaturamento", "1")
+        if guide.service_date:
+            el(g, "dataTerminoTratamento",
+               guide.service_date.isoformat())
+        procs = el(g, "procedimentosExecutados")
+        for item in guide.items:
+            proc = el(procs, "procedimentoExecutado")
+            el(proc, "dataExecucao",
+               (guide.service_date or date.today()).isoformat())
+            procedimento = el(proc, "procedimento")
+            el(procedimento, "codigoTabela", "22")
+            el(procedimento, "codigoProcedimento", item.tuss_code)
+            el(procedimento, "descricaoProcedimento",
+               item.description)
+            if item.tooth:
+                el(proc, "denteRegiao", item.tooth)
+            if item.face:
+                el(proc, "face", item.face)
+            el(proc, "quantidadeExecutada", item.qty)
+            el(proc, "valorUnitario", _tiss_money(item.unit_cents))
+            el(proc, "valorTotal", _tiss_money(item.total_cents))
+        total = el(g, "valorTotal")
+        el(total, "valorProcedimentos",
+           _tiss_money(guide.total_cents))
+        el(total, "valorTotalGeral", _tiss_money(guide.total_cents))
+    corpo_xml = ET.tostring(corpo, encoding="unicode")
+    epilogo = el(root, "epilogo")
+    el(epilogo, "hash",
+       hashlib.md5(corpo_xml.encode("utf-8")).hexdigest())
+    xml_body = ET.tostring(root, encoding="unicode")
+    return ('<?xml version="1.0" encoding="UTF-8"?>\n' + xml_body)
+
+
+def parse_insurance_return(raw_bytes):
+    """Retorno simplificado da operadora (CSV ou XML) -> lista de dicts.
+
+    CSV (`;` ou `,`) com cabeçalho: guia;status;valor_pago;protocolo;
+    motivo_glosa_codigo;motivo_glosa;valor_glosa. XML simplificado:
+    <retorno><guia numero="" status="" valorPago="" protocolo="">
+    <glosa codigo="" valor="" motivo=""/></guia></retorno>
+    (namespace ignorado). Valores em reais ("123,45").
+    """
+    text_value = raw_bytes.decode("utf-8-sig", "replace").strip()
+    rows = []
+    if text_value.startswith("<"):
+        root = ET.fromstring(text_value)
+
+        def local(tag):
+            return tag.rsplit("}", 1)[-1]
+
+        for node in root.iter():
+            if local(node.tag) not in ("guia", "guiaOdontologia",
+                                       "demonstrativoGuia"):
+                continue
+            row = {"guia": node.get("numero") or node.get("guia") or "",
+                   "status": node.get("status") or "",
+                   "valor_pago": node.get("valorPago")
+                   or node.get("valor_pago") or "",
+                   "protocolo": node.get("protocolo") or "",
+                   "glosa_codigo": "", "glosa_motivo": "",
+                   "valor_glosa": ""}
+            for child in node.iter():
+                name = local(child.tag)
+                if name == "numeroGuiaPrestador" and child.text:
+                    row["guia"] = child.text.strip()
+                elif name in ("valorPago", "valorLiberado") \
+                        and child.text:
+                    row["valor_pago"] = child.text.strip()
+                elif name == "glosa":
+                    row["glosa_codigo"] = child.get("codigo") or ""
+                    row["valor_glosa"] = child.get("valor") or ""
+                    row["glosa_motivo"] = child.get("motivo") or ""
+            if row["guia"]:
+                rows.append(row)
+        return rows
+    first = text_value.splitlines()[0] if text_value else ""
+    delimiter = ";" if ";" in first else ","
+    reader = csv.DictReader(io.StringIO(text_value),
+                            delimiter=delimiter)
+    for raw in reader:
+        row = {(k or "").strip().lower(): (v or "").strip()
+               for k, v in raw.items()}
+        guia = row.get("guia") or row.get("numero_guia") or ""
+        if not guia:
+            continue
+        rows.append({
+            "guia": guia,
+            "status": row.get("status") or "",
+            "valor_pago": row.get("valor_pago") or row.get("pago")
+            or "",
+            "protocolo": row.get("protocolo") or "",
+            "glosa_codigo": row.get("motivo_glosa_codigo")
+            or row.get("codigo_glosa") or "",
+            "glosa_motivo": row.get("motivo_glosa")
+            or row.get("motivo") or "",
+            "valor_glosa": row.get("valor_glosa")
+            or row.get("glosa") or "",
+        })
+    return rows
+
 
 def parse_money(value):
     """'1.234,56' ou '1234.56' -> centavos (int). Levanta ValueError."""
@@ -904,6 +1528,19 @@ def _ensure_columns(engine):
         "appointments": {
             "confirmation_sent_at": "TIMESTAMP",
             "confirmation_channel": "VARCHAR(20) DEFAULT ''",
+            "insurer_operator_id": "INTEGER",
+        },
+        # Bloco 3: vínculo paciente/orçamento com a operadora e TUSS.
+        "patients": {
+            "insurer_operator_id": "INTEGER",
+            "insurer_card_expiry": "DATE",
+            "insurer_plan": "VARCHAR(120) DEFAULT ''",
+        },
+        "budgets": {
+            "insurer_operator_id": "INTEGER",
+        },
+        "budget_items": {
+            "tuss_code": "VARCHAR(20) DEFAULT ''",
         },
     }
     insp = inspect(engine)
@@ -975,6 +1612,21 @@ def create_app(db_url=None):
         SIGNATURE_LINK_DAYS=os.environ.get("SIGNATURE_LINK_DAYS", "7"),
         INTEGRATION_HTTP_TIMEOUT=os.environ.get(
             "INTEGRATION_HTTP_TIMEOUT", "15"),
+        # Bloco 3 — convênio/TISS (sem API = manual registrado)
+        INSURANCE_API_URL=os.environ.get("INSURANCE_API_URL", ""),
+        INSURANCE_API_TOKEN=os.environ.get("INSURANCE_API_TOKEN", ""),
+        INSURANCE_ALERT_DAYS=os.environ.get("INSURANCE_ALERT_DAYS", "7"),
+        CLINIC_CNPJ=os.environ.get("CLINIC_CNPJ", ""),
+        CLINIC_CNES=os.environ.get("CLINIC_CNES", ""),
+        INSURANCE_PROVIDER_NAME=os.environ.get(
+            "INSURANCE_PROVIDER_NAME", ""),
+        INSURANCE_PROVIDER_CRO=os.environ.get(
+            "INSURANCE_PROVIDER_CRO", ""),
+        INSURANCE_PROVIDER_CRO_UF=os.environ.get(
+            "INSURANCE_PROVIDER_CRO_UF", ""),
+        INSURANCE_PROVIDER_CBOS=os.environ.get(
+            "INSURANCE_PROVIDER_CBOS", ""),
+        TISS_VERSION=os.environ.get("TISS_VERSION", "4.03.00"),
         MAX_CONTENT_LENGTH=5 * 1024 * 1024,
     )
     url = db_url or os.environ.get("DATABASE_URL", "sqlite:///clinica.db")
@@ -1029,13 +1681,34 @@ def create_app(db_url=None):
     @app.context_processor
     def inject():
         wa_open = 0
+        insurance_alerts = 0
         if g.get("user"):
             wa_open = db.scalar(select(func.count(WaDemand.id)).where(
                 WaDemand.status.notin_(["resolvida", "cancelada"]))) or 0
+            if g.user.role in ("admin", "financeiro", "recepcao"):
+                # Alertas de convênio: autorização vencendo/vencida e
+                # prazo de recurso de glosa próximo/vencido.
+                try:
+                    alert_days = max(0, int(app.config.get(
+                        "INSURANCE_ALERT_DAYS") or 7))
+                except (TypeError, ValueError):
+                    alert_days = 7
+                horizon = date.today() + timedelta(days=alert_days)
+                insurance_alerts = (db.scalar(select(func.count(
+                    AuthorizationRequest.id)).where(
+                    AuthorizationRequest.status == "autorizada",
+                    AuthorizationRequest.valid_until.is_not(None),
+                    AuthorizationRequest.valid_until <= horizon)) or 0)
+                insurance_alerts += (db.scalar(select(func.count(
+                    InsuranceGlosa.id)).where(
+                    InsuranceGlosa.status.in_(["aberta", "em_recurso"]),
+                    InsuranceGlosa.appeal_deadline.is_not(None),
+                    InsuranceGlosa.appeal_deadline <= horizon)) or 0)
         return {"user": g.get("user"), "csrf": session.get("csrf", ""),
                 "clinic": app.config["CLINIC_NAME"], "roles": ROLES,
                 "fmt_money": fmt_money, "today": date.today(),
-                "wa_open": wa_open, "category_labels": CATEGORY_LABELS}
+                "wa_open": wa_open, "category_labels": CATEGORY_LABELS,
+                "insurance_alerts": insurance_alerts}
 
     def login_required(*roles):
         def deco(fn):
@@ -1494,15 +2167,37 @@ def create_app(db_url=None):
             select(NfseInvoice).order_by(NfseInvoice.id)).all()
         signable_docs = db.scalars(select(SignableDocument).order_by(
             SignableDocument.id)).all()
+        operators = db.scalars(select(InsuranceOperator).order_by(
+            InsuranceOperator.id)).all()
+        operator_name = {o.id: o.name for o in operators}
+        ins_procedures = db.scalars(select(InsuranceProcedure).order_by(
+            InsuranceProcedure.id)).all()
+        eligibility = db.scalars(select(EligibilityCheck).order_by(
+            EligibilityCheck.id)).all()
+        authorizations = db.scalars(select(AuthorizationRequest).order_by(
+            AuthorizationRequest.id)).all()
+        ins_guides = db.scalars(select(InsuranceGuide).order_by(
+            InsuranceGuide.id)).all()
+        ins_guide_items = db.scalars(select(InsuranceGuideItem).order_by(
+            InsuranceGuideItem.id)).all()
+        ins_batches = db.scalars(select(InsuranceBatch).order_by(
+            InsuranceBatch.id)).all()
+        ins_glosas = db.scalars(select(InsuranceGlosa).order_by(
+            InsuranceGlosa.id)).all()
+        ins_appeals = db.scalars(select(InsuranceAppeal).order_by(
+            InsuranceAppeal.id)).all()
 
         datasets = [
             ("pacientes.csv",
              ["id", "nome", "cpf", "nascimento", "telefone", "email",
-              "endereco", "tipo", "convenio", "carteirinha", "alertas",
+              "endereco", "tipo", "convenio", "operadora_id",
+              "carteirinha", "carteirinha_validade", "plano", "alertas",
               "consentimento_contato", "consentimento_em", "ativo",
               "criado_em"],
              [(p.id, p.name, p.cpf, p.birth_date, p.phone, p.email,
-               p.address, p.payer_type, p.insurer, p.insurer_card,
+               p.address, p.payer_type, p.insurer,
+               p.insurer_operator_id, p.insurer_card,
+               p.insurer_card_expiry, p.insurer_plan,
                p.alerts, p.consent_contact, p.consent_at, p.active,
                p.created_at) for p in patients]),
             ("anamnese.csv",
@@ -1525,15 +2220,19 @@ def create_app(db_url=None):
                e.dentist_id, user_name.get(e.dentist_id, ""), e.tooth,
                e.procedure, e.notes, e.created_at) for e in evolutions]),
             ("orcamentos.csv",
-             ["id", "paciente_id", "paciente", "status", "observacoes",
+             ["id", "paciente_id", "paciente", "operadora_id",
+              "operadora", "status", "observacoes",
               "total_centavos", "criado_em"],
              [(b.id, b.patient_id, patient_name.get(b.patient_id, ""),
+               b.insurer_operator_id,
+               operator_name.get(b.insurer_operator_id, ""),
                b.status, b.notes, b.total_cents, b.created_at)
               for b in budgets]),
             ("orcamento_itens.csv",
-             ["id", "orcamento_id", "descricao", "dente", "quantidade",
-              "valor_unitario_centavos"],
-             [(i.id, i.budget_id, i.description, i.tooth, i.qty,
+             ["id", "orcamento_id", "descricao", "codigo_tuss", "dente",
+              "quantidade", "valor_unitario_centavos"],
+             [(i.id, i.budget_id, i.description, i.tuss_code, i.tooth,
+               i.qty,
                i.unit_cents) for i in budget_items]),
             ("pagamentos.csv",
              ["id", "paciente_id", "paciente", "orcamento_id",
@@ -1615,6 +2314,92 @@ def create_app(db_url=None):
                d.display_status, d.provider, d.signer_name,
                d.signer_cpf, d.signed_at, d.created_at)
               for d in signable_docs]),
+            ("convenio_operadoras.csv",
+             ["id", "nome", "registro_ans", "codigo_prestador",
+              "exige_autorizacao_previa", "prazo_autorizacao_dias",
+              "prazo_envio_dias", "prazo_recurso_dias",
+              "carencia_observacoes", "documentos_exigidos",
+              "portal", "ativo", "criado_em"],
+             [(o.id, o.name, o.ans_registry, o.provider_code,
+               o.requires_prior_auth, o.auth_deadline_days,
+               o.submission_deadline_days, o.appeal_deadline_days,
+               o.waiting_period_notes, o.required_documents,
+               o.portal_url, o.active, o.created_at)
+              for o in operators]),
+            ("convenio_tabela_procedimentos.csv",
+             ["id", "operadora_id", "operadora", "codigo_tuss",
+              "descricao", "valor_centavos", "ativo"],
+             [(i.id, i.operator_id,
+               operator_name.get(i.operator_id, ""), i.tuss_code,
+               i.description, i.value_cents, i.active)
+              for i in ins_procedures]),
+            ("convenio_elegibilidade.csv",
+             ["id", "operadora_id", "operadora", "paciente_id",
+              "paciente", "resultado", "protocolo", "origem",
+              "detalhes", "verificado_em"],
+             [(e.id, e.operator_id,
+               operator_name.get(e.operator_id, ""), e.patient_id,
+               patient_name.get(e.patient_id, ""), e.result,
+               e.protocol, e.source, e.details, e.checked_at)
+              for e in eligibility]),
+            ("convenio_autorizacoes.csv",
+             ["id", "operadora_id", "operadora", "paciente_id",
+              "paciente", "orcamento_id", "agendamento_id",
+              "codigo_tuss", "descricao", "quantidade", "status",
+              "numero_guia", "protocolo", "origem", "solicitada_em",
+              "validade", "criado_em"],
+             [(a.id, a.operator_id,
+               operator_name.get(a.operator_id, ""), a.patient_id,
+               patient_name.get(a.patient_id, ""), a.budget_id,
+               a.appointment_id, a.tuss_code, a.description, a.qty,
+               a.display_status, a.guide_number, a.protocol, a.source,
+               a.requested_at, a.valid_until, a.created_at)
+              for a in authorizations]),
+            ("convenio_guias.csv",
+             ["id", "numero_guia", "operadora_id", "operadora",
+              "paciente_id", "paciente", "orcamento_id",
+              "agendamento_id", "autorizacao_id", "lote_id",
+              "pagamento_id", "status", "data_atendimento",
+              "total_centavos", "recebido_centavos", "protocolo",
+              "enviada_em", "retorno_em", "status_retorno",
+              "criado_em"],
+             [(g.id, g.guide_number, g.operator_id,
+               operator_name.get(g.operator_id, ""), g.patient_id,
+               patient_name.get(g.patient_id, ""), g.budget_id,
+               g.appointment_id, g.authorization_id, g.batch_id,
+               g.payment_id, g.status, g.service_date,
+               g.total_cents, g.received_cents, g.protocol,
+               g.submitted_at, g.returned_at, g.return_status,
+               g.created_at) for g in ins_guides]),
+            ("convenio_guia_itens.csv",
+             ["id", "guia_id", "codigo_tuss", "descricao", "dente",
+              "face", "quantidade", "valor_unitario_centavos",
+              "total_centavos"],
+             [(i.id, i.guide_id, i.tuss_code, i.description, i.tooth,
+               i.face, i.qty, i.unit_cents, i.total_cents)
+              for i in ins_guide_items]),
+            ("convenio_lotes.csv",
+             ["id", "numero", "operadora_id", "operadora", "status",
+              "protocolo", "enviado_em", "retorno_em", "criado_em"],
+             [(b.id, b.number, b.operator_id,
+               operator_name.get(b.operator_id, ""), b.status,
+               b.protocol, b.submitted_at, b.returned_at,
+               b.created_at) for b in ins_batches]),
+            ("convenio_glosas.csv",
+             ["id", "guia_id", "valor_centavos", "motivo_codigo_ans",
+              "motivo", "notificada_em", "prazo_recurso", "status",
+              "criado_em"],
+             [(g.id, g.guide_id, g.amount_cents, g.reason_code,
+               g.reason_description, g.notified_at,
+               g.appeal_deadline, g.status, g.created_at)
+              for g in ins_glosas]),
+            ("convenio_recursos_glosa.csv",
+             ["id", "glosa_id", "texto", "status", "protocolo",
+              "enviado_em", "resultado", "resultado_em",
+              "recuperado_centavos", "criado_em"],
+             [(a.id, a.glosa_id, a.text, a.status, a.protocol,
+               a.sent_at, a.result, a.result_at, a.recovered_cents,
+               a.created_at) for a in ins_appeals]),
             ("usuarios.csv",
              ["id", "login", "nome", "perfil", "ativo", "2fa_ativo",
               "criado_em"],
@@ -1691,6 +2476,11 @@ def create_app(db_url=None):
                                wa_demands=wa_demands)
 
     # ---------------- pacientes ----------------
+    def active_operators():
+        return db.scalars(select(InsuranceOperator).where(
+            InsuranceOperator.active).order_by(
+            InsuranceOperator.name)).all()
+
     def patient_from_form(p):
         p.name = request.form.get("name", "").strip()
         p.cpf = re.sub(r"\D", "", request.form.get("cpf", ""))
@@ -1701,6 +2491,26 @@ def create_app(db_url=None):
                         else "particular")
         p.insurer = request.form.get("insurer", "").strip()
         p.insurer_card = request.form.get("insurer_card", "").strip()
+        # Bloco 3: operadora cadastrada (select) tem prioridade e
+        # sincroniza o texto legado `insurer`.
+        operator = None
+        raw_operator = request.form.get("insurer_operator_id", "")
+        if raw_operator:
+            try:
+                operator = db.get(InsuranceOperator, int(raw_operator))
+            except ValueError:
+                operator = None
+        p.insurer_operator_id = operator.id if operator else None
+        if operator:
+            p.insurer = operator.name
+            p.payer_type = "convenio"
+        expiry = request.form.get("insurer_card_expiry", "")
+        try:
+            p.insurer_card_expiry = (date.fromisoformat(expiry)
+                                     if expiry else None)
+        except ValueError:
+            p.insurer_card_expiry = None
+        p.insurer_plan = request.form.get("insurer_plan", "").strip()
         p.alerts = request.form.get("alerts", "").strip()
         bd = request.form.get("birth_date", "")
         p.birth_date = date.fromisoformat(bd) if bd else None
@@ -1741,7 +2551,8 @@ def create_app(db_url=None):
                 db.commit()
                 flash("Paciente cadastrado.", "ok")
                 return redirect(url_for("patient_detail", pid=p.id))
-        return render_template("patient_form.html", p=p, title="Novo paciente")
+        return render_template("patient_form.html", p=p, title="Novo paciente",
+                               operators=active_operators())
 
     @app.route("/pacientes/<int:pid>")
     @login_required()
@@ -1782,7 +2593,8 @@ def create_app(db_url=None):
                 db.commit()
                 flash("Paciente atualizado.", "ok")
                 return redirect(url_for("patient_detail", pid=p.id))
-        return render_template("patient_form.html", p=p, title="Editar paciente")
+        return render_template("patient_form.html", p=p, title="Editar paciente",
+                               operators=active_operators())
 
     @app.post("/pacientes/<int:pid>/anamnese")
     @login_required("admin", "dentista")
@@ -1834,6 +2646,7 @@ def create_app(db_url=None):
         patients_all = db.scalars(select(Patient).where(
             Patient.active).order_by(Patient.name)).all()
         return render_template("agenda.html", day=day, appts=appts,
+                               operators=active_operators(),
                                dentists=dentists, patients=patients_all,
                                statuses=APPT_STATUS,
                                prev_day=day - timedelta(days=1),
@@ -1868,8 +2681,20 @@ def create_app(db_url=None):
                   f"esse dentista às {conflict.starts_at:%H:%M}. "
                   "Marque 'encaixe' para forçar.", "erro")
             return redirect(url_for("agenda", dia=starts.date().isoformat()))
+        operator_id = None
+        raw_op = request.form.get("insurer_operator_id", "")
+        if raw_op:
+            try:
+                op = db.get(InsuranceOperator, int(raw_op))
+                operator_id = op.id if op else None
+            except ValueError:
+                operator_id = None
+        if operator_id is None:
+            patient = db.get(Patient, patient_id)
+            operator_id = patient.insurer_operator_id if patient else None
         appt = Appointment(patient_id=patient_id, dentist_id=dentist_id,
                            starts_at=starts, duration_min=duration,
+                           insurer_operator_id=operator_id,
                            procedure=request.form.get("procedure", "").strip(),
                            notes=request.form.get("notes", "").strip())
         db.add(appt)
@@ -1901,6 +2726,7 @@ def create_app(db_url=None):
         patients_all = db.scalars(select(Patient).where(
             Patient.active).order_by(Patient.name)).all()
         return render_template("budgets.html", budgets=items,
+                               operators=active_operators(),
                                patients=patients_all, statuses=BUDGET_STATUS)
 
     @app.post("/orcamentos/novo")
@@ -1912,12 +2738,15 @@ def create_app(db_url=None):
             teeth = request.form.getlist("tooth")
             qtys = request.form.getlist("qty")
             values = request.form.getlist("unit_value")
+            tuss_codes = request.form.getlist("tuss_code")
             items = []
             for i, desc in enumerate(descs):
                 if not desc.strip():
                     continue
                 items.append(BudgetItem(
                     description=desc.strip(),
+                    tuss_code=(tuss_codes[i].strip()
+                               if i < len(tuss_codes) else ""),
                     tooth=teeth[i].strip() if i < len(teeth) else "",
                     qty=max(1, int(qtys[i] or 1)),
                     unit_cents=parse_money(values[i])))
@@ -1927,7 +2756,19 @@ def create_app(db_url=None):
         if not db.get(Patient, patient_id) or not items:
             flash("Selecione o paciente e ao menos um item.", "erro")
             return redirect(url_for("budgets"))
+        operator_id = None
+        raw_op = request.form.get("insurer_operator_id", "")
+        if raw_op:
+            try:
+                op = db.get(InsuranceOperator, int(raw_op))
+                operator_id = op.id if op else None
+            except ValueError:
+                operator_id = None
+        if operator_id is None:
+            patient = db.get(Patient, patient_id)
+            operator_id = patient.insurer_operator_id if patient else None
         b = Budget(patient_id=patient_id, items=items,
+                   insurer_operator_id=operator_id,
                    notes=request.form.get("notes", "").strip())
         db.add(b)
         db.flush()
@@ -3332,6 +4173,1250 @@ def create_app(db_url=None):
         return render_template("assinar_public.html", d=doc,
                                state="pendente",
                                disclaimer=SIGNATURE_DISCLAIMER)
+
+    # ---------------- Bloco 3: convênio / TISS ----------------
+    INS_VIEW_ROLES = ("admin", "financeiro", "recepcao")
+    INS_ADMIN_ROLES = ("admin", "financeiro")
+
+    def insurance_api_configured():
+        return bool(_cfg("INSURANCE_API_URL")
+                    and _cfg("INSURANCE_API_TOKEN"))
+
+    def insurance_alert_days():
+        try:
+            return max(0, int(app.config.get("INSURANCE_ALERT_DAYS")
+                              or 7))
+        except (TypeError, ValueError):
+            return 7
+
+    def insurance_provider_data():
+        return {
+            "name": app.config.get("CLINIC_NAME") or "",
+            "cnpj": _cfg("CLINIC_CNPJ") or _cfg("NFSE_CLINIC_CNPJ"),
+            "cnes": _cfg("CLINIC_CNES"),
+            "professional_name": _cfg("INSURANCE_PROVIDER_NAME"),
+            "cro": _cfg("INSURANCE_PROVIDER_CRO"),
+            "cro_uf": _cfg("INSURANCE_PROVIDER_CRO_UF"),
+            "cbos": _cfg("INSURANCE_PROVIDER_CBOS"),
+            "tiss_version": _cfg("TISS_VERSION") or "4.03.00",
+        }
+
+    def _form_date(name, default=None):
+        raw = request.form.get(name, "").strip()
+        if not raw:
+            return default
+        try:
+            return date.fromisoformat(raw)
+        except ValueError:
+            return default
+
+    def _form_int(name, default=0, lo=None, hi=None):
+        try:
+            value = int(request.form.get(name) or default)
+        except (TypeError, ValueError):
+            value = default
+        if lo is not None:
+            value = max(lo, value)
+        if hi is not None:
+            value = min(hi, value)
+        return value
+
+    def _form_id(name):
+        raw = request.form.get(name, "")
+        try:
+            return int(raw) if raw else None
+        except ValueError:
+            return None
+
+    def insurance_table_by_code(operator_id):
+        rows = db.scalars(select(InsuranceProcedure).where(
+            InsuranceProcedure.operator_id == operator_id,
+            InsuranceProcedure.active)).all()
+        return {r.tuss_code.strip(): r for r in rows}
+
+    def guide_errors(guide):
+        return validate_insurance_guide(
+            guide, insurance_table_by_code(guide.operator_id),
+            provider=insurance_provider_data())
+
+    def insurance_alert_lists():
+        days = insurance_alert_days()
+        auths = db.scalars(select(AuthorizationRequest).where(
+            AuthorizationRequest.status == "autorizada",
+            AuthorizationRequest.valid_until.is_not(None),
+            AuthorizationRequest.valid_until
+            <= date.today() + timedelta(days=days)).order_by(
+            AuthorizationRequest.valid_until)).all()
+        glosas = db.scalars(select(InsuranceGlosa).where(
+            InsuranceGlosa.status.in_(["aberta", "em_recurso"]),
+            InsuranceGlosa.appeal_deadline.is_not(None),
+            InsuranceGlosa.appeal_deadline
+            <= date.today() + timedelta(days=days)).order_by(
+            InsuranceGlosa.appeal_deadline)).all()
+        return auths, glosas
+
+    def settle_guide_payment(guide, amount_cents, paid_date=None,
+                             protocol="", source="manual"):
+        """Baixa recebimento do convênio: cria Payment uma vez por
+        valor informado e atualiza recebido/status da guia."""
+        amount_cents = int(amount_cents or 0)
+        if amount_cents <= 0:
+            return None
+        pay = Payment(
+            patient_id=guide.patient_id, budget_id=guide.budget_id,
+            amount_cents=amount_cents, method="Convênio",
+            paid_at=paid_date or date.today(),
+            notes=(f"Convênio guia {guide.guide_number} "
+                   f"({guide.operator.name if guide.operator else ''})"
+                   + (f" protocolo {protocol}" if protocol else "")
+                   + f" [{source}]")[:255],
+            created_by=g.user.id if g.user else None)
+        db.add(pay)
+        db.flush()
+        guide.received_cents = (guide.received_cents or 0) + amount_cents
+        guide.payment_id = pay.id
+        if protocol:
+            guide.protocol = protocol[:80]
+        guide.status = ("paga" if guide.received_cents
+                        >= guide.total_cents else "parcial")
+        audit("recebimento convênio", "insurance_guide", guide.id,
+              details=f"pagamento={pay.id} valor={amount_cents} "
+                      f"origem={source} protocolo={protocol}")
+        return pay
+
+    # ---- operadoras e tabelas ----
+    def operator_from_form(op):
+        op.name = request.form.get("name", "").strip()
+        op.ans_registry = re.sub(
+            r"\D", "", request.form.get("ans_registry", ""))
+        op.provider_code = request.form.get("provider_code",
+                                            "").strip()
+        op.requires_prior_auth = (
+            request.form.get("requires_prior_auth") == "1")
+        op.auth_deadline_days = _form_int("auth_deadline_days", 30,
+                                          lo=0, hi=3650)
+        op.submission_deadline_days = _form_int(
+            "submission_deadline_days", 30, lo=0, hi=3650)
+        op.appeal_deadline_days = _form_int("appeal_deadline_days", 30,
+                                            lo=0, hi=3650)
+        op.waiting_period_notes = request.form.get(
+            "waiting_period_notes", "").strip()
+        op.required_documents = request.form.get(
+            "required_documents", "").strip()
+        op.portal_url = request.form.get("portal_url", "").strip()
+        op.notes = request.form.get("notes", "").strip()
+        op.active = request.form.get("active", "1") == "1"
+        return op
+
+    @app.route("/convenios", methods=["GET", "POST"])
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_operators():
+        if request.method == "POST":
+            if g.user.role not in INS_ADMIN_ROLES:
+                abort(403, "Seu perfil não cadastra operadoras.")
+            op = operator_from_form(InsuranceOperator())
+            if len(op.name) < 2:
+                flash("Informe o nome da operadora.", "erro")
+            else:
+                db.add(op)
+                db.flush()
+                audit("criar operadora", "insurance_operator", op.id,
+                      details=f"ans={op.ans_registry}")
+                db.commit()
+                flash(f"Operadora {op.name} cadastrada. Agora cadastre "
+                      "a tabela de procedimentos (TUSS).", "ok")
+                return redirect(url_for("insurance_operator_detail",
+                                        oid=op.id))
+        operators = db.scalars(select(InsuranceOperator).order_by(
+            InsuranceOperator.active.desc(),
+            InsuranceOperator.name)).all()
+        auth_alerts, glosa_alerts = insurance_alert_lists()
+        return render_template(
+            "convenios.html", operators=operators,
+            auth_alerts=auth_alerts, glosa_alerts=glosa_alerts,
+            alert_days=insurance_alert_days(),
+            api_configured=insurance_api_configured())
+
+    @app.route("/convenios/<int:oid>")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_operator_detail(oid):
+        op = db.get(InsuranceOperator, oid) or abort(404)
+        return render_template("convenio_detail.html", op=op)
+
+    @app.post("/convenios/<int:oid>/editar")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_operator_edit(oid):
+        op = db.get(InsuranceOperator, oid) or abort(404)
+        operator_from_form(op)
+        if len(op.name) < 2:
+            flash("Informe o nome da operadora.", "erro")
+            db.rollback()
+        else:
+            audit("editar operadora", "insurance_operator", op.id)
+            db.commit()
+            flash("Operadora atualizada.", "ok")
+        return redirect(url_for("insurance_operator_detail", oid=op.id))
+
+    @app.post("/convenios/<int:oid>/procedimentos")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_procedure_new(oid):
+        op = db.get(InsuranceOperator, oid) or abort(404)
+        code = request.form.get("tuss_code", "").strip()
+        try:
+            value = parse_money(request.form.get("value", ""))
+        except ValueError:
+            value = -1
+        if not code or value < 0:
+            flash("Informe código TUSS e valor válido.", "erro")
+        elif db.scalar(select(InsuranceProcedure).where(
+                InsuranceProcedure.operator_id == op.id,
+                InsuranceProcedure.tuss_code == code,
+                InsuranceProcedure.active)):
+            flash(f"Código TUSS {code} já está na tabela ativa desta "
+                  "operadora; edite o item existente.", "erro")
+        else:
+            item = InsuranceProcedure(
+                operator_id=op.id, tuss_code=code,
+                description=request.form.get("description",
+                                             "").strip(),
+                value_cents=value)
+            db.add(item)
+            db.flush()
+            audit("criar procedimento tabela convênio",
+                  "insurance_procedure", item.id,
+                  details=f"operadora={op.id} tuss={code} "
+                          f"valor={value}")
+            db.commit()
+            flash(f"TUSS {code} incluído na tabela de {op.name}.",
+                  "ok")
+        return redirect(url_for("insurance_operator_detail", oid=op.id))
+
+    @app.post("/convenios/procedimentos/<int:iid>/editar")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_procedure_edit(iid):
+        item = db.get(InsuranceProcedure, iid) or abort(404)
+        try:
+            value = parse_money(request.form.get("value", ""))
+        except ValueError:
+            flash("Valor inválido.", "erro")
+            return redirect(url_for("insurance_operator_detail",
+                                    oid=item.operator_id))
+        item.description = request.form.get("description",
+                                            "").strip()
+        item.value_cents = value
+        item.active = request.form.get("active", "1") == "1"
+        audit("editar procedimento tabela convênio",
+              "insurance_procedure", item.id,
+              details=f"tuss={item.tuss_code} valor={value} "
+                      f"ativo={item.active}")
+        db.commit()
+        flash("Procedimento da tabela atualizado.", "ok")
+        return redirect(url_for("insurance_operator_detail",
+                                oid=item.operator_id))
+
+    @app.post("/convenios/<int:oid>/procedimentos/importar")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_procedures_import(oid):
+        """Importa tabela CSV: codigo_tuss;descricao;valor."""
+        op = db.get(InsuranceOperator, oid) or abort(404)
+        upload = request.files.get("file")
+        raw = upload.read() if upload else b""
+        if not raw:
+            flash("Selecione o arquivo CSV da tabela.", "erro")
+            return redirect(url_for("insurance_operator_detail",
+                                    oid=op.id))
+        text_value = raw.decode("utf-8-sig", "replace")
+        first = text_value.splitlines()[0] if text_value else ""
+        delimiter = ";" if ";" in first else ","
+        reader = csv.DictReader(io.StringIO(text_value),
+                                delimiter=delimiter)
+        created = updated = skipped = 0
+        existing = {r.tuss_code: r for r in db.scalars(select(
+            InsuranceProcedure).where(
+            InsuranceProcedure.operator_id == op.id)).all()}
+        for raw_row in reader:
+            row = {(k or "").strip().lower(): (v or "").strip()
+                   for k, v in raw_row.items()}
+            code = (row.get("codigo_tuss") or row.get("tuss")
+                    or row.get("codigo") or "")
+            if not code:
+                skipped += 1
+                continue
+            try:
+                value = parse_money(row.get("valor") or "0")
+            except ValueError:
+                skipped += 1
+                continue
+            desc = row.get("descricao") or row.get("description") or ""
+            if code in existing:
+                existing[code].description = desc
+                existing[code].value_cents = value
+                existing[code].active = True
+                updated += 1
+            else:
+                item = InsuranceProcedure(operator_id=op.id,
+                                          tuss_code=code,
+                                          description=desc,
+                                          value_cents=value)
+                db.add(item)
+                existing[code] = item
+                created += 1
+        audit("importar tabela convênio", "insurance_operator", op.id,
+              details=f"criados={created} atualizados={updated} "
+                      f"ignorados={skipped}")
+        db.commit()
+        flash(f"Tabela importada: {created} novo(s), {updated} "
+              f"atualizado(s), {skipped} linha(s) ignorada(s).", "ok")
+        return redirect(url_for("insurance_operator_detail", oid=op.id))
+
+    # ---- elegibilidade e autorização ----
+    def insurance_api_call(path, payload):
+        url = _cfg("INSURANCE_API_URL").rstrip("/") + path
+        status, data = provider_http_json(
+            "POST", url, _cfg("INSURANCE_API_TOKEN"), payload,
+            timeout=_http_timeout())
+        if status >= 400:
+            raise RuntimeError(
+                f"API de convênio respondeu {status}: "
+                f"{_provider_pick(data, 'erro', 'error', 'message')}")
+        return data
+
+    def _normalize_auth_status(raw):
+        value = str(raw or "").strip().lower()
+        mapping = {"authorized": "autorizada", "approved": "autorizada",
+                   "autorizada": "autorizada", "aprovada": "autorizada",
+                   "denied": "negada", "negada": "negada",
+                   "rejected": "negada", "pending": "solicitada",
+                   "solicitada": "solicitada", "expired": "vencida",
+                   "vencida": "vencida", "cancelled": "cancelada",
+                   "cancelada": "cancelada"}
+        return mapping.get(value, "solicitada")
+
+    @app.route("/convenios/autorizacoes")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_authorizations():
+        auths = db.scalars(select(AuthorizationRequest).order_by(
+            AuthorizationRequest.id.desc()).limit(200)).all()
+        checks = db.scalars(select(EligibilityCheck).order_by(
+            EligibilityCheck.id.desc()).limit(50)).all()
+        patients_all = db.scalars(select(Patient).where(
+            Patient.active).order_by(Patient.name)).all()
+        budgets_all = db.scalars(select(Budget).order_by(
+            Budget.created_at.desc()).limit(200)).all()
+        auth_alerts, glosa_alerts = insurance_alert_lists()
+        return render_template(
+            "autorizacoes.html", auths=auths, checks=checks,
+            operators=active_operators(), patients=patients_all,
+            budgets=budgets_all, statuses=AUTHORIZATION_STATUS,
+            results=ELIGIBILITY_RESULTS,
+            api_configured=insurance_api_configured(),
+            alert_days=insurance_alert_days(),
+            auth_alerts=auth_alerts, glosa_alerts=glosa_alerts)
+
+    @app.post("/convenios/elegibilidade")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_eligibility_new():
+        operator = db.get(InsuranceOperator,
+                          _form_id("operator_id") or 0)
+        patient = db.get(Patient, _form_id("patient_id") or 0)
+        if not operator or not patient:
+            flash("Selecione operadora e paciente.", "erro")
+            return redirect(url_for("insurance_authorizations"))
+        check = EligibilityCheck(
+            operator_id=operator.id, patient_id=patient.id,
+            result=(request.form.get("result")
+                    if request.form.get("result")
+                    in ELIGIBILITY_RESULTS else "elegivel"),
+            protocol=request.form.get("protocol", "").strip(),
+            details=request.form.get("details", "").strip(),
+            source="manual", created_by=g.user.id)
+        if request.form.get("use_api") == "1":
+            if not insurance_api_configured():
+                flash("Sem API de convênio configurada "
+                      "(INSURANCE_API_URL/TOKEN): verificação "
+                      "registrada como manual.", "erro")
+            else:
+                try:
+                    data = insurance_api_call("/eligibility", {
+                        "operator_ans": operator.ans_registry,
+                        "operator_name": operator.name,
+                        "card_number": patient.insurer_card,
+                        "patient_name": patient.name,
+                        "patient_cpf": patient.cpf})
+                    eligible = _provider_pick(
+                        data, "eligible", "elegivel", "result",
+                        "status")
+                    check.result = (
+                        "elegivel" if eligible is True or str(
+                            eligible).lower() in (
+                            "true", "sim", "elegivel", "eligible",
+                            "ativo", "active") else "inelegivel")
+                    check.protocol = str(_provider_pick(
+                        data, "protocol", "protocolo"))[:80]
+                    check.details = str(_provider_pick(
+                        data, "details", "detalhes", "message",
+                        "mensagem"))[:1000]
+                    check.source = "api"
+                except RuntimeError as exc:
+                    check.result = "erro"
+                    check.details = str(exc)[:1000]
+                    check.source = "api"
+        db.add(check)
+        db.flush()
+        audit("verificar elegibilidade convênio",
+              "insurance_eligibility", check.id,
+              details=f"resultado={check.result} "
+                      f"origem={check.source} "
+                      f"protocolo={check.protocol}")
+        db.commit()
+        flash(f"Elegibilidade de {patient.name} em {operator.name}: "
+              f"{check.result}"
+              + (f" (protocolo {check.protocol})"
+                 if check.protocol else "") + ".",
+              "ok" if check.result == "elegivel" else "erro")
+        return redirect(url_for("insurance_authorizations"))
+
+    @app.post("/convenios/autorizacoes/nova")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_authorization_new():
+        operator = db.get(InsuranceOperator,
+                          _form_id("operator_id") or 0)
+        patient = db.get(Patient, _form_id("patient_id") or 0)
+        if not operator or not patient:
+            flash("Selecione operadora e paciente.", "erro")
+            return redirect(url_for("insurance_authorizations"))
+        budget = db.get(Budget, _form_id("budget_id") or 0)
+        if budget and budget.patient_id != patient.id:
+            flash("Orçamento não pertence a esse paciente.", "erro")
+            return redirect(url_for("insurance_authorizations"))
+        auth = AuthorizationRequest(
+            operator_id=operator.id, patient_id=patient.id,
+            budget_id=budget.id if budget else None,
+            appointment_id=_form_id("appointment_id"),
+            tuss_code=request.form.get("tuss_code", "").strip(),
+            description=request.form.get("description", "").strip(),
+            qty=_form_int("qty", 1, lo=1, hi=999),
+            status=(request.form.get("status")
+                    if request.form.get("status")
+                    in AUTHORIZATION_STATUS else "solicitada"),
+            guide_number=request.form.get("guide_number",
+                                          "").strip(),
+            protocol=request.form.get("protocol", "").strip(),
+            requested_at=_form_date("requested_at", date.today()),
+            valid_until=_form_date("valid_until"),
+            notes=request.form.get("notes", "").strip(),
+            source="manual", created_by=g.user.id)
+        if request.form.get("use_api") == "1":
+            if not insurance_api_configured():
+                flash("Sem API de convênio configurada "
+                      "(INSURANCE_API_URL/TOKEN): solicitação "
+                      "registrada como manual.", "erro")
+            else:
+                try:
+                    data = insurance_api_call("/authorizations", {
+                        "operator_ans": operator.ans_registry,
+                        "operator_name": operator.name,
+                        "card_number": patient.insurer_card,
+                        "patient_name": patient.name,
+                        "patient_cpf": patient.cpf,
+                        "tuss_code": auth.tuss_code,
+                        "description": auth.description,
+                        "quantity": auth.qty,
+                        "budget_id": auth.budget_id})
+                    auth.status = _normalize_auth_status(
+                        _provider_pick(data, "status"))
+                    auth.guide_number = str(_provider_pick(
+                        data, "guide_number", "authorization_number",
+                        "numero_guia", "senha"))[:60]
+                    auth.protocol = str(_provider_pick(
+                        data, "protocol", "protocolo"))[:80]
+                    auth.provider_id = str(_provider_pick(
+                        data, "id", "authorization_id"))[:120]
+                    valid = str(_provider_pick(
+                        data, "valid_until", "validade") or "")
+                    try:
+                        auth.valid_until = date.fromisoformat(
+                            valid[:10]) if valid else auth.valid_until
+                    except ValueError:
+                        pass
+                    auth.source = "api"
+                except RuntimeError as exc:
+                    auth.status = "erro"
+                    auth.error_message = str(exc)[:1000]
+                    auth.source = "api"
+        if (auth.status == "autorizada" and not auth.valid_until
+                and operator.auth_deadline_days):
+            auth.valid_until = (auth.requested_at or date.today()) \
+                + timedelta(days=operator.auth_deadline_days)
+        db.add(auth)
+        db.flush()
+        audit("solicitar autorização convênio",
+              "insurance_authorization", auth.id,
+              details=f"status={auth.status} origem={auth.source} "
+                      f"guia={auth.guide_number}")
+        db.commit()
+        flash(f"Autorização registrada: {auth.display_status}"
+              + (f", guia/senha {auth.guide_number}"
+                 if auth.guide_number else "")
+              + (f", validade {auth.valid_until:%d/%m/%Y}"
+                 if auth.valid_until else "") + ".",
+              "ok" if auth.status in ("autorizada", "solicitada")
+              else "erro")
+        return redirect(url_for("insurance_authorizations"))
+
+    @app.post("/convenios/autorizacoes/<int:aid>/atualizar")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_authorization_update(aid):
+        auth = db.get(AuthorizationRequest, aid) or abort(404)
+        status = request.form.get("status", "")
+        if status in AUTHORIZATION_STATUS:
+            auth.status = status
+        auth.guide_number = (request.form.get("guide_number", "")
+                             .strip() or auth.guide_number)
+        auth.protocol = (request.form.get("protocol", "").strip()
+                         or auth.protocol)
+        auth.valid_until = _form_date("valid_until", auth.valid_until)
+        if (auth.status == "autorizada" and not auth.valid_until
+                and auth.operator.auth_deadline_days):
+            auth.valid_until = date.today() + timedelta(
+                days=auth.operator.auth_deadline_days)
+        audit("atualizar autorização convênio",
+              "insurance_authorization", auth.id,
+              details=f"status={auth.status} guia={auth.guide_number}")
+        db.commit()
+        flash("Autorização atualizada.", "ok")
+        return redirect(url_for("insurance_authorizations"))
+
+    @app.post("/convenios/autorizacoes/<int:aid>/consultar")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_authorization_query(aid):
+        auth = db.get(AuthorizationRequest, aid) or abort(404)
+        if not insurance_api_configured() or not auth.provider_id:
+            flash("Consulta por API indisponível (sem "
+                  "INSURANCE_API_URL/TOKEN ou sem id do provedor): "
+                  "atualize manualmente com o retorno da operadora.",
+                  "erro")
+            return redirect(url_for("insurance_authorizations"))
+        url = (_cfg("INSURANCE_API_URL").rstrip("/")
+               + f"/authorizations/{auth.provider_id}")
+        try:
+            status, data = provider_http_json(
+                "GET", url, _cfg("INSURANCE_API_TOKEN"),
+                timeout=_http_timeout())
+            if status >= 400:
+                raise RuntimeError(f"API respondeu {status}")
+        except RuntimeError as exc:
+            auth.error_message = str(exc)[:1000]
+            audit("consultar autorização convênio",
+                  "insurance_authorization", auth.id,
+                  details=f"erro={exc}")
+            db.commit()
+            flash(f"Falha na consulta: {exc}", "erro")
+            return redirect(url_for("insurance_authorizations"))
+        auth.status = _normalize_auth_status(
+            _provider_pick(data, "status"))
+        auth.guide_number = str(_provider_pick(
+            data, "guide_number", "authorization_number",
+            "numero_guia", "senha") or auth.guide_number)[:60]
+        auth.protocol = str(_provider_pick(
+            data, "protocol", "protocolo") or auth.protocol)[:80]
+        valid = str(_provider_pick(data, "valid_until", "validade")
+                    or "")
+        try:
+            if valid:
+                auth.valid_until = date.fromisoformat(valid[:10])
+        except ValueError:
+            pass
+        auth.error_message = ""
+        audit("consultar autorização convênio",
+              "insurance_authorization", auth.id,
+              details=f"status={auth.status}")
+        db.commit()
+        flash(f"Autorização consultada: {auth.display_status}.", "ok")
+        return redirect(url_for("insurance_authorizations"))
+
+    # ---- guias GTO/TISS ----
+    @app.route("/convenios/guias")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_guides():
+        status = request.args.get("status", "")
+        stmt = select(InsuranceGuide).order_by(
+            InsuranceGuide.id.desc()).limit(200)
+        if status in GUIDE_STATUS:
+            stmt = stmt.where(InsuranceGuide.status == status)
+        guides = db.scalars(stmt).all()
+        patients_all = db.scalars(select(Patient).where(
+            Patient.active).order_by(Patient.name)).all()
+        budgets_all = db.scalars(select(Budget).order_by(
+            Budget.created_at.desc()).limit(200)).all()
+        auths = db.scalars(select(AuthorizationRequest).where(
+            AuthorizationRequest.status == "autorizada").order_by(
+            AuthorizationRequest.id.desc()).limit(200)).all()
+        pre_budget = None
+        raw = request.args.get("orcamento", "")
+        if raw.isdigit():
+            pre_budget = db.get(Budget, int(raw))
+        return render_template(
+            "guias.html", guides=guides, operators=active_operators(),
+            patients=patients_all, budgets=budgets_all, auths=auths,
+            statuses=GUIDE_STATUS, status=status,
+            pre_budget=pre_budget)
+
+    @app.post("/convenios/guias/nova")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_guide_new():
+        operator = db.get(InsuranceOperator,
+                          _form_id("operator_id") or 0)
+        patient = db.get(Patient, _form_id("patient_id") or 0)
+        budget = db.get(Budget, _form_id("budget_id") or 0)
+        if budget and not patient:
+            patient = budget.patient
+        if budget and operator is None and budget.insurer_operator_id:
+            operator = db.get(InsuranceOperator,
+                              budget.insurer_operator_id)
+        if not operator or not patient:
+            flash("Selecione operadora e paciente (ou um orçamento "
+                  "vinculado a operadora).", "erro")
+            return redirect(url_for("insurance_guides"))
+        if budget and budget.patient_id != patient.id:
+            flash("Orçamento não pertence a esse paciente.", "erro")
+            return redirect(url_for("insurance_guides"))
+        auth = db.get(AuthorizationRequest,
+                      _form_id("authorization_id") or 0)
+        if auth and (auth.patient_id != patient.id
+                     or auth.operator_id != operator.id):
+            flash("Autorização não é deste paciente/operadora.",
+                  "erro")
+            return redirect(url_for("insurance_guides"))
+        table = insurance_table_by_code(operator.id)
+        items = []
+        codes = request.form.getlist("item_tuss")
+        descs = request.form.getlist("item_description")
+        teeth = request.form.getlist("item_tooth")
+        faces = request.form.getlist("item_face")
+        qtys = request.form.getlist("item_qty")
+        values = request.form.getlist("item_value")
+        try:
+            for i, code in enumerate(codes):
+                code = code.strip()
+                desc = descs[i].strip() if i < len(descs) else ""
+                if not code and not desc:
+                    continue
+                raw_value = values[i] if i < len(values) else ""
+                if raw_value.strip():
+                    unit = parse_money(raw_value)
+                elif code in table:
+                    unit = table[code].value_cents
+                else:
+                    unit = 0
+                if not desc and code in table:
+                    desc = table[code].description
+                items.append(InsuranceGuideItem(
+                    tuss_code=code, description=desc,
+                    tooth=teeth[i].strip() if i < len(teeth) else "",
+                    face=faces[i].strip() if i < len(faces) else "",
+                    qty=max(1, int(qtys[i] or 1))
+                    if i < len(qtys) else 1,
+                    unit_cents=unit))
+        except ValueError:
+            flash("Itens da guia inválidos (quantidade/valor).",
+                  "erro")
+            return redirect(url_for("insurance_guides"))
+        if not items and budget:
+            for bi in budget.items:
+                code = (bi.tuss_code or "").strip()
+                items.append(InsuranceGuideItem(
+                    tuss_code=code, description=bi.description,
+                    tooth=bi.tooth, qty=bi.qty,
+                    unit_cents=bi.unit_cents))
+        if not items:
+            flash("Informe ao menos um procedimento TUSS (ou um "
+                  "orçamento com itens).", "erro")
+            return redirect(url_for("insurance_guides"))
+        guide_number = request.form.get("guide_number", "").strip()
+        if guide_number and db.scalar(select(InsuranceGuide).where(
+                InsuranceGuide.guide_number == guide_number)):
+            flash(f"Já existe guia com número {guide_number}.",
+                  "erro")
+            return redirect(url_for("insurance_guides"))
+        guide = InsuranceGuide(
+            operator_id=operator.id, patient_id=patient.id,
+            budget_id=budget.id if budget else None,
+            appointment_id=_form_id("appointment_id"),
+            authorization_id=auth.id if auth else None,
+            guide_number=guide_number
+            or f"tmp-{secrets.token_hex(6)}",
+            service_date=_form_date("service_date", date.today()),
+            notes=request.form.get("notes", "").strip(),
+            items=items, created_by=g.user.id)
+        db.add(guide)
+        db.flush()
+        if not guide_number:
+            guide.guide_number = f"GTO-{guide.id:06d}"
+        audit("criar guia convênio", "insurance_guide", guide.id,
+              details=f"numero={guide.guide_number} "
+                      f"total={guide.total_cents}")
+        db.commit()
+        errors = guide_errors(guide)
+        if errors:
+            flash("Guia criada como rascunho com pendências de "
+                  "validação (ver na guia).", "erro")
+        else:
+            flash("Guia criada e válida para envio.", "ok")
+        return redirect(url_for("insurance_guide_detail",
+                                gid=guide.id))
+
+    @app.route("/convenios/guias/<int:gid>")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_guide_detail(gid):
+        guide = db.get(InsuranceGuide, gid) or abort(404)
+        return render_template("guia_detail.html", guide=guide,
+                               errors=guide_errors(guide))
+
+    @app.post("/convenios/guias/<int:gid>/validar")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_guide_validate(gid):
+        guide = db.get(InsuranceGuide, gid) or abort(404)
+        errors = guide_errors(guide)
+        if errors:
+            if guide.status == "pronta":
+                guide.status = "rascunho"
+            audit("validar guia convênio", "insurance_guide", guide.id,
+                  details=f"{len(errors)} erro(s): "
+                          + "; ".join(errors)[:800])
+            db.commit()
+            flash(f"Validação pré-envio: {len(errors)} pendência(s) "
+                  "— corrija antes de fechar lote/enviar.", "erro")
+        else:
+            if guide.status == "rascunho":
+                guide.status = "pronta"
+            audit("validar guia convênio", "insurance_guide", guide.id,
+                  details="sem erros")
+            db.commit()
+            flash("Guia válida: pronta para lote/envio.", "ok")
+        return redirect(url_for("insurance_guide_detail", gid=guide.id))
+
+    @app.post("/convenios/guias/<int:gid>/itens")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_guide_item_new(gid):
+        guide = db.get(InsuranceGuide, gid) or abort(404)
+        if guide.status not in ("rascunho", "pronta"):
+            flash("Guia já enviada/paga: itens não podem mudar.",
+                  "erro")
+            return redirect(url_for("insurance_guide_detail",
+                                    gid=guide.id))
+        code = request.form.get("tuss_code", "").strip()
+        table = insurance_table_by_code(guide.operator_id)
+        try:
+            raw = request.form.get("value", "")
+            unit = (parse_money(raw) if raw.strip()
+                    else table[code].value_cents if code in table
+                    else 0)
+            qty = max(1, int(request.form.get("qty") or 1))
+        except ValueError:
+            flash("Quantidade/valor inválidos.", "erro")
+            return redirect(url_for("insurance_guide_detail",
+                                    gid=guide.id))
+        item = InsuranceGuideItem(
+            guide_id=guide.id, tuss_code=code,
+            description=(request.form.get("description", "").strip()
+                         or (table[code].description
+                             if code in table else "")),
+            tooth=request.form.get("tooth", "").strip(),
+            face=request.form.get("face", "").strip(),
+            qty=qty, unit_cents=unit)
+        db.add(item)
+        if guide.status == "pronta":
+            guide.status = "rascunho"
+        db.flush()
+        audit("adicionar item guia convênio", "insurance_guide",
+              guide.id, details=f"tuss={code} valor={unit}")
+        db.commit()
+        flash("Item adicionado; valide a guia novamente.", "ok")
+        return redirect(url_for("insurance_guide_detail", gid=guide.id))
+
+    @app.post("/convenios/guias/<int:gid>/itens/<int:iid>/remover")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_guide_item_remove(gid, iid):
+        guide = db.get(InsuranceGuide, gid) or abort(404)
+        item = db.get(InsuranceGuideItem, iid) or abort(404)
+        if item.guide_id != guide.id:
+            abort(404)
+        if guide.status not in ("rascunho", "pronta"):
+            flash("Guia já enviada/paga: itens não podem mudar.",
+                  "erro")
+            return redirect(url_for("insurance_guide_detail",
+                                    gid=guide.id))
+        db.delete(item)
+        if guide.status == "pronta":
+            guide.status = "rascunho"
+        audit("remover item guia convênio", "insurance_guide",
+              guide.id, details=f"tuss={item.tuss_code}")
+        db.commit()
+        flash("Item removido; valide a guia novamente.", "ok")
+        return redirect(url_for("insurance_guide_detail", gid=guide.id))
+
+    @app.get("/convenios/guias/<int:gid>/xml")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_guide_xml(gid):
+        guide = db.get(InsuranceGuide, gid) or abort(404)
+        xml = build_tiss_xml([guide], guide.batch.number
+                             if guide.batch else guide.guide_number,
+                             insurance_provider_data(), seq=guide.id)
+        audit("baixar XML guia convênio", "insurance_guide", guide.id)
+        db.commit()
+        return app.response_class(
+            xml, mimetype="application/xml",
+            headers={"Content-Disposition":
+                     f'attachment; filename="guia-'
+                     f'{guide.guide_number}.xml"'})
+
+    @app.post("/convenios/guias/<int:gid>/recebimento")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_guide_payment(gid):
+        guide = db.get(InsuranceGuide, gid) or abort(404)
+        try:
+            amount = parse_money(request.form.get("amount", ""))
+        except ValueError:
+            amount = 0
+        if amount <= 0:
+            flash("Informe o valor recebido do convênio.", "erro")
+        elif guide.received_cents + amount > guide.total_cents:
+            flash("Recebimento maior que o total da guia "
+                  f"({fmt_money(guide.total_cents)}; já recebido "
+                  f"{fmt_money(guide.received_cents)}). Confira o "
+                  "valor antes de baixar.", "erro")
+        else:
+            settle_guide_payment(
+                guide, amount,
+                paid_date=_form_date("paid_at", date.today()),
+                protocol=request.form.get("protocol", "").strip(),
+                source="manual")
+            db.commit()
+            flash(f"Recebimento de {fmt_money(amount)} baixado no "
+                  "financeiro (Convênio) e vinculado ao orçamento.",
+                  "ok")
+        return redirect(url_for("insurance_guide_detail", gid=guide.id))
+
+    # ---- lotes, envio e retorno ----
+    @app.route("/convenios/lotes")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_batches():
+        batches = db.scalars(select(InsuranceBatch).order_by(
+            InsuranceBatch.id.desc()).limit(200)).all()
+        free_guides = db.scalars(select(InsuranceGuide).where(
+            InsuranceGuide.batch_id.is_(None),
+            InsuranceGuide.status.in_(["rascunho", "pronta"])).order_by(
+            InsuranceGuide.id.desc()).limit(200)).all()
+        return render_template("lotes.html", batches=batches,
+                               free_guides=free_guides,
+                               operators=active_operators())
+
+    @app.post("/convenios/lotes/novo")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_batch_new():
+        operator = db.get(InsuranceOperator,
+                          _form_id("operator_id") or 0)
+        guide_ids = []
+        for raw in request.form.getlist("guide_ids"):
+            try:
+                guide_ids.append(int(raw))
+            except ValueError:
+                pass
+        if not operator or not guide_ids:
+            flash("Selecione a operadora e ao menos uma guia.",
+                  "erro")
+            return redirect(url_for("insurance_batches"))
+        if len(guide_ids) > TISS_BATCH_MAX_GUIDES:
+            flash(f"Lote TISS aceita até {TISS_BATCH_MAX_GUIDES} "
+                  "guias do mesmo tipo.", "erro")
+            return redirect(url_for("insurance_batches"))
+        guides = db.scalars(select(InsuranceGuide).where(
+            InsuranceGuide.id.in_(guide_ids))).all()
+        if len(guides) != len(set(guide_ids)):
+            flash("Alguma guia selecionada não existe mais.", "erro")
+            return redirect(url_for("insurance_batches"))
+        wrong = [g.guide_number for g in guides
+                 if g.operator_id != operator.id or g.batch_id]
+        if wrong:
+            flash("Guias de outra operadora ou já em lote: "
+                  + ", ".join(wrong), "erro")
+            return redirect(url_for("insurance_batches"))
+        batch = InsuranceBatch(
+            operator_id=operator.id,
+            number=f"tmp-{secrets.token_hex(6)}",
+            notes=request.form.get("notes", "").strip(),
+            created_by=g.user.id)
+        db.add(batch)
+        db.flush()
+        batch.number = (f"LOTE-{date.today():%Y%m}-{batch.id:04d}")
+        for guide in guides:
+            guide.batch_id = batch.id
+        audit("criar lote convênio", "insurance_batch", batch.id,
+              details=f"numero={batch.number} guias={len(guides)}")
+        db.commit()
+        flash(f"Lote {batch.number} criado com {len(guides)} "
+              "guia(s). Valide e feche antes de enviar.", "ok")
+        return redirect(url_for("insurance_batch_detail",
+                                bid=batch.id))
+
+    @app.route("/convenios/lotes/<int:bid>")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_batch_detail(bid):
+        batch = db.get(InsuranceBatch, bid) or abort(404)
+        errors = {g.id: guide_errors(g) for g in batch.guides}
+        return render_template("lote_detail.html", batch=batch,
+                               errors=errors)
+
+    @app.post("/convenios/lotes/<int:bid>/fechar")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_batch_close(bid):
+        batch = db.get(InsuranceBatch, bid) or abort(404)
+        if batch.status != "aberto":
+            flash("Só lote aberto pode ser fechado.", "erro")
+            return redirect(url_for("insurance_batch_detail",
+                                    bid=batch.id))
+        problems = []
+        for guide in batch.guides:
+            for error in guide_errors(guide):
+                problems.append(f"{guide.guide_number}: {error}")
+        if not batch.guides:
+            problems.append("Lote sem guias.")
+        if problems:
+            audit("fechar lote convênio", "insurance_batch", batch.id,
+                  details=f"bloqueado: {len(problems)} erro(s)")
+            db.commit()
+            flash("Lote NÃO fechado — validação pré-envio apontou: "
+                  + " | ".join(problems[:5])
+                  + (" …" if len(problems) > 5 else ""), "erro")
+            return redirect(url_for("insurance_batch_detail",
+                                    bid=batch.id))
+        batch.status = "fechado"
+        for guide in batch.guides:
+            if guide.status == "rascunho":
+                guide.status = "pronta"
+        audit("fechar lote convênio", "insurance_batch", batch.id,
+              details=f"guias={len(batch.guides)} "
+                      f"total={batch.total_cents}")
+        db.commit()
+        flash("Lote fechado e validado. Baixe o XML e envie à "
+              "operadora (portal/API), depois registre o protocolo.",
+              "ok")
+        return redirect(url_for("insurance_batch_detail", bid=batch.id))
+
+    @app.get("/convenios/lotes/<int:bid>/xml")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_batch_xml(bid):
+        batch = db.get(InsuranceBatch, bid) or abort(404)
+        if not batch.guides:
+            abort(404, "Lote sem guias.")
+        xml = build_tiss_xml(batch.guides, batch.number,
+                             insurance_provider_data(), seq=batch.id)
+        audit("baixar XML lote convênio", "insurance_batch", batch.id,
+              details=f"guias={len(batch.guides)}")
+        db.commit()
+        return app.response_class(
+            xml, mimetype="application/xml",
+            headers={"Content-Disposition":
+                     f'attachment; filename="{batch.number}.xml"'})
+
+    @app.post("/convenios/lotes/<int:bid>/enviar")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_batch_send(bid):
+        batch = db.get(InsuranceBatch, bid) or abort(404)
+        if batch.status != "fechado":
+            flash("Feche o lote (com validação) antes de registrar "
+                  "o envio.", "erro")
+            return redirect(url_for("insurance_batch_detail",
+                                    bid=batch.id))
+        problems = [f"{g.guide_number}: {e}" for g in batch.guides
+                    for e in guide_errors(g)]
+        if problems:
+            flash("Envio bloqueado pela validação pré-envio: "
+                  + " | ".join(problems[:5]), "erro")
+            return redirect(url_for("insurance_batch_detail",
+                                    bid=batch.id))
+        batch.status = "enviado"
+        batch.protocol = request.form.get("protocol", "").strip()
+        batch.submitted_at = _form_date("submitted_at", date.today())
+        for guide in batch.guides:
+            guide.status = "enviada"
+            guide.submitted_at = batch.submitted_at
+            if batch.protocol:
+                guide.protocol = batch.protocol
+        audit("enviar lote convênio", "insurance_batch", batch.id,
+              details=f"protocolo={batch.protocol} "
+                      f"guias={len(batch.guides)}")
+        db.commit()
+        flash("Envio do lote registrado"
+              + (f" (protocolo {batch.protocol})"
+                 if batch.protocol else "") + ".", "ok")
+        return redirect(url_for("insurance_batch_detail", bid=batch.id))
+
+    def apply_insurance_return(rows, batch=None):
+        """Aplica retorno simplificado: status, baixa e glosa."""
+        summary = {"guias": 0, "baixadas": 0, "glosas": 0,
+                   "ignoradas": 0}
+        for row in rows:
+            guide = db.scalar(select(InsuranceGuide).where(
+                InsuranceGuide.guide_number == row["guia"]))
+            if guide is None and str(row["guia"]).isdigit():
+                guide = db.get(InsuranceGuide, int(row["guia"]))
+            if guide is None or (batch and guide.batch_id != batch.id):
+                summary["ignoradas"] += 1
+                continue
+            summary["guias"] += 1
+            guide.returned_at = date.today()
+            guide.return_status = (row.get("status") or "")[:60]
+            if row.get("protocolo"):
+                guide.protocol = row["protocolo"][:80]
+            try:
+                paid = parse_money(row.get("valor_pago") or "")
+            except ValueError:
+                paid = 0
+            if paid > guide.received_cents:
+                amount = min(paid - guide.received_cents,
+                             guide.total_cents - guide.received_cents)
+                if amount > 0:
+                    settle_guide_payment(
+                        guide, amount, protocol=row.get("protocolo",
+                                                         ""),
+                        source="retorno operadora")
+                    summary["baixadas"] += 1
+            try:
+                glosa_amount = parse_money(
+                    row.get("valor_glosa") or "")
+            except ValueError:
+                glosa_amount = 0
+            if glosa_amount > 0:
+                code = (row.get("glosa_codigo") or "").strip()
+                duplicate = db.scalar(select(InsuranceGlosa).where(
+                    InsuranceGlosa.guide_id == guide.id,
+                    InsuranceGlosa.amount_cents == glosa_amount,
+                    InsuranceGlosa.reason_code == code,
+                    InsuranceGlosa.notified_at == date.today()))
+                if not duplicate:
+                    deadline_days = (
+                        guide.operator.appeal_deadline_days
+                        if guide.operator else 30)
+                    db.add(InsuranceGlosa(
+                        guide_id=guide.id,
+                        amount_cents=glosa_amount, reason_code=code,
+                        reason_description=(
+                            row.get("glosa_motivo") or "")[:500],
+                        notified_at=date.today(),
+                        appeal_deadline=date.today() + timedelta(
+                            days=deadline_days or 0),
+                        created_by=g.user.id if g.user else None))
+                    summary["glosas"] += 1
+                if guide.status != "paga":
+                    guide.status = "glosada"
+            status = (row.get("status") or "").strip().lower()
+            if status in ("paga", "pago", "liberada") \
+                    and guide.received_cents >= guide.total_cents:
+                guide.status = "paga"
+            elif status in ("glosada", "negada", "recusada") \
+                    and guide.status != "paga":
+                guide.status = "glosada"
+            elif status in ("parcial",) \
+                    and guide.status not in ("paga", "glosada"):
+                guide.status = "parcial"
+        if batch and summary["guias"]:
+            batch.status = "retornado"
+            batch.returned_at = date.today()
+        return summary
+
+    @app.post("/convenios/retorno/importar")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_return_import():
+        batch = db.get(InsuranceBatch, _form_id("batch_id") or 0)
+        upload = request.files.get("file")
+        raw = upload.read() if upload else b""
+        back = local_path(request.form.get("back")) or url_for(
+            "insurance_batches")
+        if not raw:
+            flash("Selecione o arquivo de retorno (CSV ou XML).",
+                  "erro")
+            return redirect(back)
+        try:
+            rows = parse_insurance_return(raw)
+        except ET.ParseError:
+            flash("Arquivo XML de retorno inválido (malformado).",
+                  "erro")
+            return redirect(back)
+        if not rows:
+            flash("Nenhuma guia reconhecida no retorno. Confira o "
+                  "formato documentado no README (Bloco 3).", "erro")
+            return redirect(back)
+        summary = apply_insurance_return(rows, batch=batch)
+        audit("importar retorno convênio", "insurance_batch",
+              batch.id if batch else None,
+              details=str(summary))
+        db.commit()
+        flash(f"Retorno importado: {summary['guias']} guia(s) "
+              f"atualizada(s), {summary['baixadas']} baixa(s) no "
+              f"financeiro, {summary['glosas']} glosa(s) nova(s), "
+              f"{summary['ignoradas']} linha(s) ignorada(s).", "ok")
+        return redirect(back)
+
+    @app.post("/convenios/lotes/<int:bid>/retorno")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_batch_return(bid):
+        batch = db.get(InsuranceBatch, bid) or abort(404)
+        batch.status = "retornado"
+        batch.returned_at = _form_date("returned_at", date.today())
+        if request.form.get("protocol", "").strip():
+            batch.protocol = request.form["protocol"].strip()
+        audit("registrar retorno lote convênio", "insurance_batch",
+              batch.id, details=f"protocolo={batch.protocol}")
+        db.commit()
+        flash("Retorno do lote registrado. Baixe os recebimentos "
+              "nas guias ou importe o arquivo de retorno.", "ok")
+        return redirect(url_for("insurance_batch_detail", bid=batch.id))
+
+    # ---- glosas e recursos ----
+    @app.route("/convenios/glosas")
+    @login_required(*INS_VIEW_ROLES)
+    def insurance_glosas():
+        glosas = db.scalars(select(InsuranceGlosa).order_by(
+            InsuranceGlosa.appeal_deadline.is_(None),
+            InsuranceGlosa.appeal_deadline,
+            InsuranceGlosa.id.desc()).limit(200)).all()
+        guides = db.scalars(select(InsuranceGuide).where(
+            InsuranceGuide.status.in_(
+                ["enviada", "parcial", "glosada", "paga"])).order_by(
+            InsuranceGuide.id.desc()).limit(200)).all()
+        _auth_alerts, glosa_alerts = insurance_alert_lists()
+        return render_template(
+            "glosas.html", glosas=glosas, guides=guides,
+            statuses=GLOSA_STATUS, appeal_statuses=APPEAL_STATUS,
+            alert_days=insurance_alert_days(),
+            glosa_alerts=glosa_alerts)
+
+    @app.post("/convenios/glosas/nova")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_glosa_new():
+        guide = db.get(InsuranceGuide, _form_id("guide_id") or 0)
+        try:
+            amount = parse_money(request.form.get("amount", ""))
+        except ValueError:
+            amount = 0
+        if not guide or amount <= 0:
+            flash("Selecione a guia e informe o valor glosado.",
+                  "erro")
+            return redirect(url_for("insurance_glosas"))
+        notified = _form_date("notified_at", date.today())
+        deadline = _form_date("appeal_deadline")
+        if not deadline:
+            days = (guide.operator.appeal_deadline_days
+                    if guide.operator else 30)
+            deadline = notified + timedelta(days=days or 0)
+        glosa = InsuranceGlosa(
+            guide_id=guide.id, amount_cents=amount,
+            reason_code=request.form.get("reason_code", "").strip(),
+            reason_description=request.form.get(
+                "reason_description", "").strip(),
+            notified_at=notified, appeal_deadline=deadline,
+            created_by=g.user.id)
+        db.add(glosa)
+        if guide.status != "paga":
+            guide.status = "glosada"
+        db.flush()
+        audit("registrar glosa convênio", "insurance_glosa", glosa.id,
+              details=f"guia={guide.guide_number} valor={amount} "
+                      f"motivo={glosa.reason_code} "
+                      f"prazo={deadline}")
+        db.commit()
+        flash(f"Glosa registrada. Prazo de recurso até "
+              f"{deadline:%d/%m/%Y}.", "ok")
+        return redirect(url_for("insurance_glosas"))
+
+    @app.post("/convenios/glosas/<int:gid>/status")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_glosa_status(gid):
+        glosa = db.get(InsuranceGlosa, gid) or abort(404)
+        status = request.form.get("status", "")
+        if status in GLOSA_STATUS:
+            glosa.status = status
+            audit("atualizar glosa convênio", "insurance_glosa",
+                  glosa.id, details=f"status={status}")
+            db.commit()
+            flash("Glosa atualizada.", "ok")
+        return redirect(url_for("insurance_glosas"))
+
+    @app.post("/convenios/glosas/<int:gid>/recurso")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_appeal_new(gid):
+        glosa = db.get(InsuranceGlosa, gid) or abort(404)
+        text_value = request.form.get("text", "").strip()
+        if not text_value:
+            flash("Escreva o texto do recurso.", "erro")
+            return redirect(url_for("insurance_glosas"))
+        status = (request.form.get("status")
+                  if request.form.get("status") in APPEAL_STATUS
+                  else "rascunho")
+        appeal = InsuranceAppeal(
+            glosa_id=glosa.id, text=text_value, status=status,
+            protocol=request.form.get("protocol", "").strip(),
+            sent_at=(_form_date("sent_at", date.today())
+                     if status == "enviado" else None),
+            created_by=g.user.id)
+        db.add(appeal)
+        if status == "enviado":
+            glosa.status = "em_recurso"
+        db.flush()
+        audit("criar recurso glosa", "insurance_appeal", appeal.id,
+              details=f"glosa={glosa.id} status={status}")
+        db.commit()
+        flash("Recurso registrado"
+              + (" e glosa marcada em recurso."
+                 if status == "enviado" else " como rascunho."),
+              "ok")
+        return redirect(url_for("insurance_glosas"))
+
+    @app.post("/convenios/recursos/<int:aid>/atualizar")
+    @login_required(*INS_ADMIN_ROLES)
+    def insurance_appeal_update(aid):
+        appeal = db.get(InsuranceAppeal, aid) or abort(404)
+        glosa = appeal.glosa
+        status = request.form.get("status", "")
+        if status in APPEAL_STATUS:
+            appeal.status = status
+        appeal.protocol = (request.form.get("protocol", "").strip()
+                           or appeal.protocol)
+        if appeal.status == "enviado" and not appeal.sent_at:
+            appeal.sent_at = _form_date("sent_at", date.today())
+            glosa.status = "em_recurso"
+        appeal.result = (request.form.get("result", "").strip()
+                         or appeal.result)
+        try:
+            recovered = parse_money(
+                request.form.get("recovered", ""))
+        except ValueError:
+            recovered = 0
+        if appeal.status in ("deferido", "indeferido"):
+            appeal.result_at = _form_date("result_at", date.today())
+            glosa.status = ("deferida" if appeal.status == "deferido"
+                            else "indeferida")
+            if appeal.status == "deferido" and recovered > 0:
+                appeal.recovered_cents = recovered
+                guide = glosa.guide
+                amount = min(
+                    recovered,
+                    guide.total_cents - guide.received_cents)
+                if amount > 0:
+                    settle_guide_payment(
+                        guide, amount, protocol=appeal.protocol,
+                        source="recurso de glosa deferido")
+        audit("atualizar recurso glosa", "insurance_appeal", appeal.id,
+              details=f"status={appeal.status} "
+                      f"recuperado={appeal.recovered_cents}")
+        db.commit()
+        flash("Recurso atualizado"
+              + (f"; {fmt_money(appeal.recovered_cents)} baixado no "
+                 "financeiro." if appeal.recovered_cents else "."),
+              "ok")
+        return redirect(url_for("insurance_glosas"))
 
     # ---------------- WhatsApp (Cloud API oficial) ----------------
     WA_ROLES = ("admin", "recepcao", "dentista")
