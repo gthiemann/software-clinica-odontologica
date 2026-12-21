@@ -40,3 +40,12 @@ h1{font-size:1.45rem}h2{font-size:1.15rem}
 .bolha{max-width:78%;padding:.55rem .8rem;border-radius:12px;background:#eef3f5;align-self:flex-start;white-space:pre-wrap}
 .bolha.out{background:#d9f0dd;align-self:flex-end}
 .bolha .mutado{font-size:.78rem;margin-top:.25rem}
+
+.funil{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:1rem;align-items:start}
+.funil-coluna{margin:0}
+.funil-card{border:1px solid #dde6ea;border-radius:8px;padding:.6rem;margin:.6rem 0}
+.funil-card.parado{border-color:#e5a3a3;background:#fdf2f2}
+tr.atrasada{background:#fdf2f2}
+.status.perdido,.status.bloqueado,.status.falhou,.status.expirada,.status.recusada{background:#f6dcdc}
+.status.aprovado,.status.concluido,.status.enviado,.status.agendou,.status.converteu,.status.aceita{background:#d9f0dd}
+.status.simulado,.status.respondeu,.status.ofertado,.status.pendente{background:#fdf3d7}

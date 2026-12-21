@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>CRM — lista de espera da agenda</h1>
+<p><a class="botao" href="{{ url_for('crm_home') }}">Recall/campanhas</a>
+<a class="botao" href="{{ url_for('crm_funil') }}">Funil de orçamentos</a>
+<a class="botao" href="{{ url_for('agenda') }}">Agenda</a></p>
+<p class="mutado">Quando uma consulta é cancelada (na agenda ou pelo WhatsApp), o sistema oferece o horário por WhatsApp aos primeiros pacientes compatíveis da lista.
+A oferta expira em {{ offer_hours }}h; quem responder <strong>ACEITAR ENCAIXE</strong> primeiro fica com o horário, ou a recepção confirma manualmente aqui.</p>
+{% if expired %}<div class="alerta ok">{{ expired }} oferta(s) vencida(s) expirada(s) agora.</div>{% endif %}
+
+<section class="cartao">
+  <h2>Entrar na lista de espera</h2>
+  <form method="post" action="{{ url_for('crm_waitlist_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Paciente
+        <select name="patient_id" required><option value="">— selecione —</option>
+        {% for p in patients %}<option value="{{ p.id }}">{{ p.name }}</option>{% endfor %}</select></label>
+      <label>Dentista (opcional)
+        <select name="dentist_id"><option value="">— qualquer —</option>
+        {% for d in dentists %}<option value="{{ d.id }}">{{ d.name }}</option>{% endfor %}</select></label>
+      <label>Procedimento <input name="procedure" placeholder="Limpeza, avaliação…"></label>
+      <label>Prioridade
+        <select name="priority">{% for pr in priorities %}<option value="{{ pr }}" {% if pr == 'normal' %}selected{% endif %}>{{ pr }}</option>{% endfor %}</select></label>
+      <label>Período preferido
+        <select name="preferred_period">{% for key, label in periods.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></label>
+      <label>A partir de <input name="window_start" type="date"></label>
+      <label>Até <input name="window_end" type="date"></label>
+    </div>
+    <label>Observações <input name="notes"></label>
+    <label><input type="checkbox" name="consent_confirmed" value="1" style="width:auto">
+      O paciente pediu para ser chamado por WhatsApp se abrir encaixe</label>
+    <button class="primario" type="submit">Adicionar à lista</button>
+  </form>
+</section>
+
+<section class="cartao">
+  <h2>Quem está esperando</h2>
+  {% if entries %}
+  <table><tr><th>Paciente</th><th>Dentista</th><th>Procedimento</th><th>Janela/período</th><th>Prioridade</th><th>Status</th><th>Desde</th><th>Ofertar horário / ações</th></tr>
+  {% for e in entries %}
+  <tr><td><a href="{{ url_for('patient_detail', pid=e.patient_id) }}">{{ e.patient.name }}</a>
+      {% if not e.consent_confirmed %}<br><span class="mutado">sem consentimento de encaixe registrado</span>{% endif %}</td>
+    <td>{{ e.dentist.name if e.dentist else 'qualquer' }}</td>
+    <td>{{ e.procedure or '—' }}</td>
+    <td class="mutado">{{ periods.get(e.preferred_period, e.preferred_period) }}
+      {% if e.window_start %}· de {{ e.window_start.strftime('%d/%m/%Y') }}{% endif %}
+      {% if e.window_end %}· até {{ e.window_end.strftime('%d/%m/%Y') }}{% endif %}</td>
+    <td>{{ e.priority }}</td>
+    <td><span class="status">{{ e.status }}</span></td>
+    <td>{{ e.created_at|localtime('%d/%m/%Y') }}</td>
+    <td>{% if e.status in ['aguardando', 'ofertado'] %}
+      <form method="post" action="{{ url_for('crm_waitlist_offer', eid=e.id) }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input name="starts_at" type="datetime-local" required>
+        <select name="dentist_id"><option value="">dentista da lista/qualquer</option>
+          {% for d in dentists %}<option value="{{ d.id }}">{{ d.name }}</option>{% endfor %}</select>
+        <input name="duration_min" type="number" value="30" min="5" max="480">
+        <button type="submit">ofertar encaixe</button>
+      </form>
+      <form class="inline" method="post" action="{{ url_for('crm_waitlist_cancel', eid=e.id) }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">retirar da lista</button></form>
+    {% endif %}</td></tr>
+  {% endfor %}</table>
+  {% else %}<p>Ninguém na lista de espera.</p>{% endif %}
+</section>
+
+<section class="cartao">
+  <h2>Ofertas de encaixe recentes</h2>
+  {% if offers %}
+  <table><tr><th>Paciente</th><th>Horário oferecido</th><th>Dentista</th><th>Status</th><th>Envio WhatsApp</th><th>Expira</th><th>Ações</th></tr>
+  {% for o in offers %}
+  <tr><td>{{ o.entry.patient.name }}</td>
+    <td>{{ o.offered_starts_at.strftime('%d/%m/%Y às %H:%M') }}{% if o.procedure %} ({{ o.procedure }}){% endif %}</td>
+    <td>{{ o.dentist.name if o.dentist else '—' }}</td>
+    <td><span class="status">{{ o.status }}</span></td>
+    <td class="mutado">{{ o.send_status }}{% if o.send_detail %} — {{ o.send_detail }}{% endif %}</td>
+    <td>{{ o.expires_at|localtime('%d/%m %H:%M') if o.expires_at else '—' }}</td>
+    <td>{% if o.status == 'pendente' %}
+      <form class="inline" method="post" action="{{ url_for('crm_offer_action', oid=o.id, acao='aceitar') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">confirmar encaixe</button></form>
+      <form class="inline" method="post" action="{{ url_for('crm_offer_action', oid=o.id, acao='recusar') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">recusar</button></form>
+    {% elif o.created_appointment_id %}agendamento #{{ o.created_appointment_id }}{% endif %}</td></tr>
+  {% endfor %}</table>
+  {% else %}<p>Nenhuma oferta ainda. Cancele uma consulta futura ou ofereça um horário manualmente acima.</p>{% endif %}
+</section>
+{% endblock %}

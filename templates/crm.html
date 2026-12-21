@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>CRM — recall/resgate consentido</h1>
+<p>
+  <a class="botao" href="{{ url_for('crm_funil') }}">Funil de orçamentos</a>
+  <a class="botao" href="{{ url_for('crm_waitlist') }}">Lista de espera ({{ waiting }} aguardando)</a>
+</p>
+<p class="mutado">WhatsApp em modo <strong>{{ wa_mode }}</strong>{% if wa_mode == 'simulado' %} — sem credencial, nada sai de verdade e o envio fica registrado como simulado{% endif %}.
+Campanha só vai para quem tem consentimento de contato registrado e não pediu opt-out;
+quem não pode receber fica registrado como bloqueado, com o motivo.</p>
+
+{% if stale or overdue_tasks %}
+<section class="cartao">
+  <h2>Alertas</h2>
+  {% if stale %}<p>⚠️ {{ stale|length }} orçamento(s) parado(s) há mais de {{ stale_days }} dia(s) no funil — <a href="{{ url_for('crm_funil') }}">ver funil</a>.</p>{% endif %}
+  {% if overdue_tasks %}<p>⚠️ {{ overdue_tasks|length }} tarefa(s) de follow-up atrasada(s) — <a href="{{ url_for('crm_funil') }}">ver tarefas</a>.</p>{% endif %}
+</section>
+{% endif %}
+
+<section class="cartao">
+  <h2>Segmentos calculados</h2>
+  <p class="mutado">Recall de última visita: mais de {{ recall_months }} meses sem atendimento e sem consulta futura.
+  A contagem mostra quantos podem receber (consentimento + sem opt-out) e quantos estão bloqueados.</p>
+  <table><tr><th>Segmento</th><th>Pacientes</th><th>Podem receber</th><th>Bloqueados</th><th>Exemplos</th></tr>
+  {% for s in segment_rows %}
+  <tr><td><strong>{{ s.label }}</strong></td><td>{{ s.total }}</td><td>{{ s.eligible }}</td><td>{{ s.blocked }}</td>
+  <td class="mutado">{% for p, detail in s.rows[:5] %}{{ p.name }} ({{ detail }}){% if not loop.last %}; {% endif %}{% else %}—{% endfor %}{% if s.total > 5 %} …{% endif %}</td></tr>
+  {% endfor %}</table>
+</section>
+
+<section class="cartao">
+  <h2>Nova campanha de WhatsApp</h2>
+  <form method="post" action="{{ url_for('crm_campaign_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Segmento
+        <select name="segment" required>
+          {% for s in segment_rows %}<option value="{{ s.key }}">{{ s.label }} ({{ s.eligible }} podem receber de {{ s.total }})</option>{% endfor %}
+        </select></label>
+      <label>Nome da campanha <input name="name" placeholder="Recall revisão — dezembro"></label>
+      <label>Limite de envio (máx. {{ campaign_max }})
+        <input name="send_limit" type="number" min="1" max="{{ campaign_max }}" value="{{ campaign_max }}"></label>
+    </div>
+    <label>Mensagem (modelo editável — use {nome} e {clinica}; sem preço fechado, sem diagnóstico)
+      <textarea name="message_template" required>{{ default_message }}</textarea></label>
+    <button class="primario" type="submit">Enviar campanha</button>
+    <span class="mutado">Na Cloud API, fora da janela de 24h só sai com template de recall aprovado (WHATSAPP_TEMPLATE_RECALL); sem ele, fica bloqueado com registro.</span>
+  </form>
+</section>
+
+<section class="cartao">
+  <h2>Campanhas recentes e retorno</h2>
+  {% if campaign_rows %}
+  <table><tr><th>Campanha</th><th>Segmento</th><th>Enviadas</th><th>Bloqueadas</th><th>Responderam</th><th>Agendaram</th><th>Converteram</th><th>Retorno</th><th></th></tr>
+  {% for c, m in campaign_rows %}
+  <tr><td>{{ c.name }}<br><span class="mutado">{{ c.created_at|localtime('%d/%m/%Y %H:%M') }}</span></td>
+  <td>{{ c.segment }}</td><td>{{ m.sent }}</td><td>{{ m.counts.bloqueado }}</td>
+  <td>{{ m.responded }}</td><td>{{ m.booked }}</td><td>{{ m.converted }}</td>
+  <td>{{ m.response_rate }}% resposta · {{ m.booking_rate }}% agendamento</td>
+  <td><a href="{{ url_for('crm_campaign_detail', cid=c.id) }}">abrir</a></td></tr>
+  {% endfor %}</table>
+  {% else %}<p>Nenhuma campanha ainda.</p>{% endif %}
+</section>
+{% endblock %}

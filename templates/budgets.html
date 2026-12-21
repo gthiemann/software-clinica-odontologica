@@ -10,6 +10,13 @@
         <option value="">— selecione —</option>
         {% for p in patients %}<option value="{{ p.id }}">{{ p.name }}{% if p.payer_type=='convenio' %} ({{ p.insurer }}){% endif %}</option>{% endfor %}
       </select></label>
+    <div class="linha">
+    <label>Dentista responsável (funil/CRM)
+      <select name="dentist_id"><option value="">— sem dentista —</option>
+      {% for d in dentists %}<option value="{{ d.id }}">{{ d.name }}</option>{% endfor %}</select></label>
+    <label>Origem
+      <select name="origin">{% for o in origins %}<option value="{{ o }}">{{ origin_labels[o] }}</option>{% endfor %}</select></label>
+    </div>
     <label>Operadora de convênio (opcional)
       <select name="insurer_operator_id">
         <option value="">— particular / a do paciente —</option>
@@ -32,11 +39,12 @@
 </section>
 <section class="cartao">
 {% if budgets %}
-<table><tr><th>Data</th><th>Paciente</th><th>Status</th><th>Total</th><th></th></tr>
+<table><tr><th>Data</th><th>Paciente</th><th>Status</th><th>Etapa do funil</th><th>Total</th><th></th></tr>
 {% for b in budgets %}
 <tr><td>{{ b.created_at|localtime('%d/%m/%Y') }}</td>
 <td><a href="{{ url_for('patient_detail', pid=b.patient_id) }}">{{ b.patient.name }}</a></td>
 <td><span class="status {{ b.status }}">{{ b.status }}</span></td>
+<td>{{ stage_labels.get(b.funnel_stage, b.funnel_stage or '—') }}</td>
 <td>{{ fmt_money(b.total_cents) }}</td>
 <td><a href="{{ url_for('budget_detail', bid=b.id) }}">abrir</a></td></tr>
 {% endfor %}</table>

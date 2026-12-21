@@ -1,0 +1,116 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>CRM — funil de orçamentos</h1>
+<p>{% if can_operate %}<a class="botao" href="{{ url_for('crm_home') }}">Recall/campanhas</a>
+<a class="botao" href="{{ url_for('crm_waitlist') }}">Lista de espera</a>{% endif %}
+<a class="botao" href="{{ url_for('budgets') }}">Orçamentos</a></p>
+{% if not can_operate %}<p class="mutado">Você vê só os orçamentos vinculados a você como dentista. Mover etapas, tarefas e campanhas são da recepção/admin.</p>{% endif %}
+{% if stale %}<div class="alerta erro">⚠️ {{ stale|length }} orçamento(s) parado(s) há mais de {{ stale_days }} dia(s) numa etapa aberta.</div>{% endif %}
+
+<div class="funil">
+{% for col in columns %}
+<section class="cartao funil-coluna">
+  <h2>{{ col.label }} <span class="mutado">({{ col.budgets|length }})</span></h2>
+  <p><strong>{{ fmt_money(col.total_cents) }}</strong> <span class="mutado">na etapa</span></p>
+  {% for b in col.budgets %}
+  <div class="funil-card{% if is_stale(b) %} parado{% endif %}">
+    <a href="{{ url_for('budget_detail', bid=b.id) }}">#{{ b.id }} — {{ b.patient.name }}</a><br>
+    {{ fmt_money(b.total_cents) }} · {{ days_in_stage(b) }} dia(s) na etapa{% if is_stale(b) %} ⚠️ parado{% endif %}<br>
+    <span class="mutado">{{ b.dentist.name if b.dentist else 'sem dentista' }} · origem {{ b.origin }} · {{ b.created_at|localtime('%d/%m/%Y') }}
+    {% if b.lost_reason %}· perda: {{ lost_reason_labels.get(b.lost_reason, b.lost_reason) }}{% if b.lost_reason_text %} ({{ b.lost_reason_text }}){% endif %}{% endif %}</span>
+    {% if can_operate %}
+    <form method="post" action="{{ url_for('crm_budget_stage', bid=b.id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="back" value="{{ url_for('crm_funil') }}">
+      <select name="stage">{% for s in stages %}<option value="{{ s }}" {% if s == col.stage %}selected{% endif %}>{{ stage_labels[s] }}</option>{% endfor %}</select>
+      <select name="lost_reason"><option value="">motivo da perda (se Perdido)</option>
+        {% for r in lost_reasons %}<option value="{{ r }}">{{ lost_reason_labels[r] }}</option>{% endfor %}</select>
+      <input name="lost_reason_text" placeholder="detalhe da perda (opcional)">
+      <button type="submit">Mover</button>
+    </form>
+    {% endif %}
+  </div>
+  {% else %}<p class="mutado">Nenhum orçamento.</p>{% endfor %}
+</section>
+{% endfor %}
+</div>
+
+{% if can_operate %}
+<section class="cartao">
+  <h2>Oportunidades do WhatsApp (pré-orçamento)</h2>
+  {% if opportunities %}
+  <table><tr><th>Interesse</th><th>Paciente/contato</th><th>Status</th><th>Estimativa</th><th>Follow-up</th><th></th></tr>
+  {% for o in opportunities %}
+  <tr{% if o.follow_up_date and o.follow_up_date < today %} class="atrasada"{% endif %}>
+    <td>{{ o.interest }}</td>
+    <td>{{ o.patient.name if o.patient else o.conversation.display_name }}</td>
+    <td>{{ o.status }}</td>
+    <td>{{ fmt_money(o.estimated_cents) if o.estimated_cents else '—' }}</td>
+    <td>{{ o.follow_up_date.strftime('%d/%m/%Y') if o.follow_up_date else '—' }}{% if o.follow_up_date and o.follow_up_date < today %} ⚠️{% endif %}</td>
+    <td><a href="{{ url_for('whatsapp_detail', cid=o.conversation_id) }}">conversa</a>
+    {% if o.budget_id %}· <a href="{{ url_for('budget_detail', bid=o.budget_id) }}">orçamento #{{ o.budget_id }}</a>{% endif %}</td></tr>
+  {% endfor %}</table>
+  <p class="mutado">Ao virar orçamento, crie em Orçamentos com origem <strong>WhatsApp</strong> para a conversão por origem contar certo.</p>
+  {% else %}<p>Nenhuma oportunidade aberta do WhatsApp.</p>{% endif %}
+</section>
+{% endif %}
+
+<section class="cartao">
+  <h2>Tarefas / follow-up</h2>
+  {% if tasks %}
+  <table><tr><th>Tarefa</th><th>Paciente/orçamento</th><th>Responsável</th><th>Vencimento</th><th></th></tr>
+  {% for t in tasks %}
+  <tr{% if t.overdue %} class="atrasada"{% endif %}>
+    <td>{{ t.title }}{% if t.notes %}<br><span class="mutado">{{ t.notes }}</span>{% endif %}</td>
+    <td>{% if t.patient %}<a href="{{ url_for('patient_detail', pid=t.patient_id) }}">{{ t.patient.name }}</a>{% endif %}
+        {% if t.budget_id %}· <a href="{{ url_for('budget_detail', bid=t.budget_id) }}">orçamento #{{ t.budget_id }}</a>{% endif %}</td>
+    <td>{{ t.assignee.name if t.assignee else '—' }}</td>
+    <td>{% if t.due_date %}{{ t.due_date.strftime('%d/%m/%Y') }}{% if t.overdue %} ⚠️ atrasada{% endif %}{% else %}—{% endif %}</td>
+    <td>{% if can_operate %}
+      <form class="inline" method="post" action="{{ url_for('crm_task_action', tid=t.id, acao='concluir') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">concluir</button></form>
+      <form class="inline" method="post" action="{{ url_for('crm_task_action', tid=t.id, acao='cancelar') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}"><button type="submit">cancelar</button></form>
+    {% endif %}</td></tr>
+  {% endfor %}</table>
+  {% else %}<p>Nenhuma tarefa aberta.</p>{% endif %}
+  {% if can_operate %}
+  <h3>Nova tarefa</h3>
+  <form method="post" action="{{ url_for('crm_task_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Tarefa <input name="title" required placeholder="Ligar para decidir o orçamento"></label>
+      <label>Orçamento
+        <select name="budget_id"><option value="">— nenhum —</option>
+        {% for b in budgets %}<option value="{{ b.id }}">#{{ b.id }} — {{ b.patient.name }} ({{ fmt_money(b.total_cents) }})</option>{% endfor %}</select></label>
+      <label>Responsável
+        <select name="assigned_to"><option value="">— ninguém —</option>
+        {% for u in staff %}<option value="{{ u.id }}">{{ u.name }}</option>{% endfor %}</select></label>
+      <label>Vencimento <input name="due_date" type="date"></label>
+    </div>
+    <button class="primario" type="submit">Criar tarefa</button>
+  </form>
+  {% endif %}
+</section>
+
+<section class="cartao">
+  <h2>Conversão</h2>
+  <form method="get" class="busca">
+    <label>De <input name="de" type="date" value="{{ start_day.isoformat() }}"></label>
+    <label>Até <input name="ate" type="date" value="{{ end_day.isoformat() }}"></label>
+    <button type="submit">Filtrar período</button>
+  </form>
+  <p>No período: <strong>{{ conversion.converted }} de {{ conversion.total }}</strong> orçamento(s) chegaram a aprovado/concluído
+  (<strong>{{ conversion.rate }}%</strong>), {{ fmt_money(conversion.value_converted) }} de {{ fmt_money(conversion.value_total) }}.</p>
+  <div class="linha">
+    <div><h3>Por dentista</h3>
+      <table><tr><th>Dentista</th><th>Convertidos</th><th>Taxa</th><th>Valor convertido</th></tr>
+      {% for name, c in by_dentist %}<tr><td>{{ name }}</td><td>{{ c.converted }}/{{ c.total }}</td><td>{{ c.rate }}%</td><td>{{ fmt_money(c.value_converted) }}</td></tr>
+      {% else %}<tr><td colspan="4">Sem orçamentos no período.</td></tr>{% endfor %}</table></div>
+    <div><h3>Por origem</h3>
+      <table><tr><th>Origem</th><th>Convertidos</th><th>Taxa</th><th>Valor convertido</th></tr>
+      {% for name, c in by_origin %}<tr><td>{{ name }}</td><td>{{ c.converted }}/{{ c.total }}</td><td>{{ c.rate }}%</td><td>{{ fmt_money(c.value_converted) }}</td></tr>
+      {% else %}<tr><td colspan="4">Sem orçamentos no período.</td></tr>{% endfor %}</table></div>
+  </div>
+</section>
+{% endblock %}

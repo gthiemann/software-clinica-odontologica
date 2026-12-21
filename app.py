@@ -159,9 +159,20 @@ class Budget(Base):
         ForeignKey("insurance_operators.id"), nullable=True)
     status: Mapped[str] = mapped_column(String(20), default="rascunho")
     notes: Mapped[str] = mapped_column(Text, default="")
+    # Bloco 4 (CRM): funil. `status` continua existindo (compatível com
+    # convênio/Pix/assinatura); `funnel_stage` é a etapa do funil e os
+    # dois são sincronizados nas rotas (ver CRM_STAGE_FROM_STATUS).
+    funnel_stage: Mapped[str] = mapped_column(String(20), default="")
+    stage_changed_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    dentist_id: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    origin: Mapped[str] = mapped_column(String(30), default="balcao")
+    lost_reason: Mapped[str] = mapped_column(String(40), default="")
+    lost_reason_text: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
     patient = relationship("Patient", back_populates="budgets")
     insurer_operator = relationship("InsuranceOperator")
+    dentist = relationship("User")
     items = relationship("BudgetItem", back_populates="budget",
                          cascade="all, delete-orphan", lazy="selectin")
     @property
@@ -349,6 +360,211 @@ class WaOpportunity(Base):
     conversation = relationship("WaConversation", back_populates="opportunities")
     patient = relationship("Patient")
     budget = relationship("Budget")
+
+
+# ---------------- Bloco 4: CRM ----------------
+# Etapas fixas do funil (sensatas p/ clínica pequena; configuráveis no
+# sentido de prazos/limites por env — a lista em si é fixa de propósito,
+# para conversão/relatório não quebrarem a cada renomeação).
+CRM_STAGES = ["novo", "contatado", "negociacao", "aprovado", "perdido",
+              "concluido"]
+CRM_STAGE_LABELS = {"novo": "Novo", "contatado": "Contatado",
+                    "negociacao": "Negociação", "aprovado": "Aprovado",
+                    "perdido": "Perdido", "concluido": "Concluído"}
+CRM_OPEN_STAGES = ["novo", "contatado", "negociacao"]
+# Mapeamento status legado <-> etapa, sem quebrar quem usa `status`
+# (guia de convênio exige aprovado; Pix/assinatura leem o status).
+CRM_STAGE_FROM_STATUS = {"rascunho": "novo", "apresentado": "contatado",
+                         "aprovado": "aprovado", "recusado": "perdido",
+                         "expirado": "perdido"}
+CRM_STATUS_FROM_STAGE = {"novo": "rascunho", "contatado": "apresentado",
+                         "negociacao": "apresentado",
+                         "aprovado": "aprovado", "perdido": "recusado",
+                         "concluido": "aprovado"}
+CRM_LOST_REASONS = ["preco", "sem_resposta", "fez_em_outro_lugar",
+                    "adiou", "sem_convenio", "medo_desconforto", "outro"]
+CRM_LOST_REASON_LABELS = {
+    "preco": "Preço", "sem_resposta": "Sem resposta do paciente",
+    "fez_em_outro_lugar": "Fez em outro lugar", "adiou": "Adiou o tratamento",
+    "sem_convenio": "Convênio não cobriu", "medo_desconforto": "Medo/desconforto",
+    "outro": "Outro"}
+CRM_ORIGINS = ["balcao", "whatsapp", "indicacao", "instagram", "convenio",
+               "recall", "outro"]
+CRM_ORIGIN_LABELS = {"balcao": "Balcão/presencial", "whatsapp": "WhatsApp",
+                     "indicacao": "Indicação", "instagram": "Instagram",
+                     "convenio": "Convênio", "recall": "Recall/resgate",
+                     "outro": "Outro"}
+CRM_SEGMENTS = ["ultima_visita", "tratamento_incompleto",
+                "orcamento_parado", "falta_recente", "aniversario"]
+CRM_SEGMENT_LABELS = {
+    "ultima_visita": "Última visita há muito tempo",
+    "tratamento_incompleto": "Orçamento aprovado sem agendar",
+    "orcamento_parado": "Orçamento parado no funil",
+    "falta_recente": "Faltou e não remarcou",
+    "aniversario": "Aniversário próximo"}
+CRM_RECIPIENT_STATUS = ["pendente", "bloqueado", "falhou", "enviado",
+                        "simulado", "respondeu", "agendou", "converteu"]
+WAITLIST_PRIORITIES = ["baixa", "normal", "alta", "urgente"]
+WAITLIST_PERIODS = {"qualquer": "Qualquer período", "manha": "Manhã",
+                    "tarde": "Tarde", "noite": "Noite"}
+# Texto padrão de recall: sem diagnóstico, sem preço fechado, com saída
+# (PARAR = opt-out) e oferta de humano. Editável por campanha; a clínica
+# deve aprovar o texto final (pendência registrada no roadmap).
+CRM_DEFAULT_RECALL_MESSAGE = (
+    "Olá, {nome}! Aqui é da {clinica}. Faz um tempo desde a sua última "
+    "visita e queremos saber como você está. Se quiser, podemos agendar "
+    "uma revisão/avaliação — é só responder por aqui com o período que "
+    "prefere, ou responder *atendente* para falar com nossa equipe. "
+    "Se não quiser receber estas mensagens, responda PARAR.")
+
+
+class BudgetStageEvent(Base):
+    """Histórico de etapas do funil (tempo parado/conversão honestos)."""
+    __tablename__ = "budget_stage_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    budget_id: Mapped[int] = mapped_column(ForeignKey("budgets.id"), index=True)
+    from_stage: Mapped[str] = mapped_column(String(20), default="")
+    to_stage: Mapped[str] = mapped_column(String(20))
+    reason: Mapped[str] = mapped_column(String(255), default="")
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    budget = relationship("Budget")
+    user = relationship("User")
+
+
+class CrmTask(Base):
+    """Tarefa/follow-up do CRM (orçamento e/ou paciente)."""
+    __tablename__ = "crm_tasks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    budget_id: Mapped[int] = mapped_column(ForeignKey("budgets.id"),
+                                           nullable=True, index=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"),
+                                            nullable=True, index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    assigned_to: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                             nullable=True)
+    due_date: Mapped[date] = mapped_column(Date, nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="aberta")
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    completed_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    budget = relationship("Budget")
+    patient = relationship("Patient")
+    assignee = relationship("User", foreign_keys=[assigned_to])
+    creator = relationship("User", foreign_keys=[created_by])
+
+    @property
+    def overdue(self):
+        return bool(self.status == "aberta" and self.due_date
+                    and self.due_date < date.today())
+
+
+class RecallCampaign(Base):
+    """Campanha de recall/resgate consentido (WhatsApp)."""
+    __tablename__ = "recall_campaigns"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(160))
+    segment: Mapped[str] = mapped_column(String(40))
+    message_template: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(20), default="enviada")
+    send_limit: Mapped[int] = mapped_column(Integer, default=50)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    sent_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    creator = relationship("User")
+    recipients = relationship("RecallRecipient", back_populates="campaign",
+                              order_by="RecallRecipient.id",
+                              lazy="selectin")
+
+
+class RecallRecipient(Base):
+    """Registro por paciente da campanha (enviado/respondeu/agendou/
+    converteu, ou bloqueado com o motivo — nunca some em silêncio)."""
+    __tablename__ = "recall_recipients"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    campaign_id: Mapped[int] = mapped_column(
+        ForeignKey("recall_campaigns.id"), index=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"),
+                                            index=True)
+    status: Mapped[str] = mapped_column(String(20), default="pendente")
+    blocked_reason: Mapped[str] = mapped_column(String(255), default="")
+    detail: Mapped[str] = mapped_column(String(255), default="")
+    wa_message_id: Mapped[int] = mapped_column(
+        ForeignKey("wa_messages.id"), nullable=True)
+    sent_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    responded_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    appointment_id: Mapped[int] = mapped_column(
+        ForeignKey("appointments.id"), nullable=True)
+    converted_budget_id: Mapped[int] = mapped_column(
+        ForeignKey("budgets.id"), nullable=True)
+    converted_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    campaign = relationship("RecallCampaign", back_populates="recipients")
+    patient = relationship("Patient")
+
+
+class WaitlistEntry(Base):
+    """Paciente na lista de espera da agenda."""
+    __tablename__ = "waitlist_entries"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("patients.id"),
+                                            index=True)
+    dentist_id: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    procedure: Mapped[str] = mapped_column(String(160), default="")
+    window_start: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    window_end: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    preferred_period: Mapped[str] = mapped_column(String(20),
+                                                  default="qualquer")
+    priority: Mapped[str] = mapped_column(String(10), default="normal")
+    # aguardando | ofertado | agendado | cancelado
+    status: Mapped[str] = mapped_column(String(20), default="aguardando")
+    # Recepção confirma que o paciente pediu para ser chamado p/ encaixe.
+    consent_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now,
+                                                 onupdate=_now)
+    patient = relationship("Patient")
+    dentist = relationship("User", foreign_keys=[dentist_id])
+    offers = relationship("WaitlistOffer", back_populates="entry",
+                          order_by="WaitlistOffer.id.desc()",
+                          lazy="selectin")
+
+
+class WaitlistOffer(Base):
+    """Oferta de encaixe (horário que abriu) para quem espera."""
+    __tablename__ = "waitlist_offers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    entry_id: Mapped[int] = mapped_column(ForeignKey("waitlist_entries.id"),
+                                          index=True)
+    # Consulta cancelada que abriu o horário (quando veio de cancelamento).
+    source_appointment_id: Mapped[int] = mapped_column(
+        ForeignKey("appointments.id"), nullable=True)
+    dentist_id: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    offered_starts_at: Mapped[datetime] = mapped_column(DateTime)
+    duration_min: Mapped[int] = mapped_column(Integer, default=30)
+    procedure: Mapped[str] = mapped_column(String(160), default="")
+    # pendente | aceita | recusada | expirada | cancelada
+    status: Mapped[str] = mapped_column(String(20), default="pendente")
+    # enviada | simulada | bloqueada | falhou | nao_enviada
+    send_status: Mapped[str] = mapped_column(String(20), default="nao_enviada")
+    send_detail: Mapped[str] = mapped_column(String(255), default="")
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    responded_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_appointment_id: Mapped[int] = mapped_column(
+        ForeignKey("appointments.id"), nullable=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"),
+                                            nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    entry = relationship("WaitlistEntry", back_populates="offers")
+    dentist = relationship("User", foreign_keys=[dentist_id])
 
 
 
@@ -1538,6 +1754,13 @@ def _ensure_columns(engine):
         },
         "budgets": {
             "insurer_operator_id": "INTEGER",
+            # Bloco 4 (CRM): funil de orçamentos.
+            "funnel_stage": "VARCHAR(20) DEFAULT ''",
+            "stage_changed_at": "TIMESTAMP",
+            "dentist_id": "INTEGER",
+            "origin": "VARCHAR(30) DEFAULT 'balcao'",
+            "lost_reason": "VARCHAR(40) DEFAULT ''",
+            "lost_reason_text": "TEXT DEFAULT ''",
         },
         "budget_items": {
             "tuss_code": "VARCHAR(20) DEFAULT ''",
@@ -1627,6 +1850,22 @@ def create_app(db_url=None):
         INSURANCE_PROVIDER_CBOS=os.environ.get(
             "INSURANCE_PROVIDER_CBOS", ""),
         TISS_VERSION=os.environ.get("TISS_VERSION", "4.03.00"),
+        # Bloco 4 — CRM (prazos/limites; textos e prazos finais são
+        # decisão da clínica, ver README/roadmap)
+        CRM_STALE_BUDGET_DAYS=os.environ.get("CRM_STALE_BUDGET_DAYS", "7"),
+        CRM_RECALL_MONTHS=os.environ.get("CRM_RECALL_MONTHS", "6"),
+        CRM_NO_SHOW_DAYS=os.environ.get("CRM_NO_SHOW_DAYS", "30"),
+        CRM_BIRTHDAY_DAYS=os.environ.get("CRM_BIRTHDAY_DAYS", "7"),
+        CRM_CAMPAIGN_MAX=os.environ.get("CRM_CAMPAIGN_MAX", "50"),
+        CRM_RECALL_RESPONSE_DAYS=os.environ.get(
+            "CRM_RECALL_RESPONSE_DAYS", "30"),
+        CRM_WAITLIST_OFFER_HOURS=os.environ.get(
+            "CRM_WAITLIST_OFFER_HOURS", "4"),
+        CRM_WAITLIST_OFFER_LIMIT=os.environ.get(
+            "CRM_WAITLIST_OFFER_LIMIT", "3"),
+        # Template aprovado p/ recall fora da janela de 24h (Cloud API)
+        WHATSAPP_TEMPLATE_RECALL=os.environ.get(
+            "WHATSAPP_TEMPLATE_RECALL", ""),
         MAX_CONTENT_LENGTH=5 * 1024 * 1024,
     )
     url = db_url or os.environ.get("DATABASE_URL", "sqlite:///clinica.db")
@@ -1640,6 +1879,14 @@ def create_app(db_url=None):
     app.extensions["whatsapp_sender"] = sender_from_env()
     Base.metadata.create_all(engine)
     _ensure_columns(engine)
+    # Bloco 4: orçamentos antigos ganham etapa a partir do status legado
+    # (idempotente; stage_changed_at = criação, o melhor que se sabe).
+    for _b in db.scalars(select(Budget).where(
+            (Budget.funnel_stage == "") | Budget.funnel_stage.is_(None))):
+        _b.funnel_stage = CRM_STAGE_FROM_STATUS.get(_b.status, "novo")
+        _b.stage_changed_at = _b.stage_changed_at or _b.created_at
+        _b.origin = _b.origin or "balcao"
+    db.commit()
 
     # Admin inicial por variável de ambiente (só se ainda não houver usuários)
     admin_pw = os.environ.get("ADMIN_PASSWORD", "")
@@ -1682,6 +1929,7 @@ def create_app(db_url=None):
     def inject():
         wa_open = 0
         insurance_alerts = 0
+        crm_alerts = 0
         if g.get("user"):
             wa_open = db.scalar(select(func.count(WaDemand.id)).where(
                 WaDemand.status.notin_(["resolvida", "cancelada"]))) or 0
@@ -1704,11 +1952,28 @@ def create_app(db_url=None):
                     InsuranceGlosa.status.in_(["aberta", "em_recurso"]),
                     InsuranceGlosa.appeal_deadline.is_not(None),
                     InsuranceGlosa.appeal_deadline <= horizon)) or 0)
+        if g.get("user") and g.user.role in ("admin", "recepcao"):
+            # CRM: orçamento parado no funil + tarefa vencida.
+            try:
+                stale_days = max(0, int(app.config.get(
+                    "CRM_STALE_BUDGET_DAYS") or 7))
+            except (TypeError, ValueError):
+                stale_days = 7
+            cutoff = _now() - timedelta(days=stale_days)
+            crm_alerts = (db.scalar(select(func.count(Budget.id)).where(
+                Budget.funnel_stage.in_(CRM_OPEN_STAGES),
+                Budget.stage_changed_at.is_not(None),
+                Budget.stage_changed_at < cutoff)) or 0)
+            crm_alerts += (db.scalar(select(func.count(CrmTask.id)).where(
+                CrmTask.status == "aberta",
+                CrmTask.due_date.is_not(None),
+                CrmTask.due_date < date.today())) or 0)
         return {"user": g.get("user"), "csrf": session.get("csrf", ""),
                 "clinic": app.config["CLINIC_NAME"], "roles": ROLES,
                 "fmt_money": fmt_money, "today": date.today(),
                 "wa_open": wa_open, "category_labels": CATEGORY_LABELS,
-                "insurance_alerts": insurance_alerts}
+                "insurance_alerts": insurance_alerts,
+                "crm_alerts": crm_alerts}
 
     def login_required(*roles):
         def deco(fn):
@@ -2186,6 +2451,19 @@ def create_app(db_url=None):
             InsuranceGlosa.id)).all()
         ins_appeals = db.scalars(select(InsuranceAppeal).order_by(
             InsuranceAppeal.id)).all()
+        # Bloco 4 (CRM)
+        stage_events = db.scalars(select(BudgetStageEvent).order_by(
+            BudgetStageEvent.id)).all()
+        crm_tasks = db.scalars(select(CrmTask).order_by(
+            CrmTask.id)).all()
+        recall_campaigns = db.scalars(select(RecallCampaign).order_by(
+            RecallCampaign.id)).all()
+        recall_recipients = db.scalars(select(RecallRecipient).order_by(
+            RecallRecipient.id)).all()
+        waitlist_entries = db.scalars(select(WaitlistEntry).order_by(
+            WaitlistEntry.id)).all()
+        waitlist_offers = db.scalars(select(WaitlistOffer).order_by(
+            WaitlistOffer.id)).all()
 
         datasets = [
             ("pacientes.csv",
@@ -2221,12 +2499,17 @@ def create_app(db_url=None):
                e.procedure, e.notes, e.created_at) for e in evolutions]),
             ("orcamentos.csv",
              ["id", "paciente_id", "paciente", "operadora_id",
-              "operadora", "status", "observacoes",
+              "operadora", "status", "etapa_funil", "etapa_desde",
+              "dentista_id", "dentista", "origem", "motivo_perda",
+              "motivo_perda_texto", "observacoes",
               "total_centavos", "criado_em"],
              [(b.id, b.patient_id, patient_name.get(b.patient_id, ""),
                b.insurer_operator_id,
                operator_name.get(b.insurer_operator_id, ""),
-               b.status, b.notes, b.total_cents, b.created_at)
+               b.status, b.funnel_stage, b.stage_changed_at,
+               b.dentist_id, user_name.get(b.dentist_id, ""),
+               b.origin, b.lost_reason, b.lost_reason_text,
+               b.notes, b.total_cents, b.created_at)
               for b in budgets]),
             ("orcamento_itens.csv",
              ["id", "orcamento_id", "descricao", "codigo_tuss", "dente",
@@ -2400,6 +2683,64 @@ def create_app(db_url=None):
              [(a.id, a.glosa_id, a.text, a.status, a.protocol,
                a.sent_at, a.result, a.result_at, a.recovered_cents,
                a.created_at) for a in ins_appeals]),
+            ("crm_orcamento_etapas.csv",
+             ["id", "orcamento_id", "de_etapa", "para_etapa", "motivo",
+              "usuario", "criado_em"],
+             [(e.id, e.budget_id, e.from_stage, e.to_stage, e.reason,
+               user_name.get(e.user_id, ""), e.created_at)
+              for e in stage_events]),
+            ("crm_tarefas.csv",
+             ["id", "orcamento_id", "paciente_id", "paciente", "titulo",
+              "responsavel", "vencimento", "status", "observacoes",
+              "criada_por", "concluida_em", "criada_em"],
+             [(t.id, t.budget_id, t.patient_id,
+               patient_name.get(t.patient_id, ""), t.title,
+               user_name.get(t.assigned_to, ""), t.due_date, t.status,
+               t.notes, user_name.get(t.created_by, ""), t.completed_at,
+               t.created_at) for t in crm_tasks]),
+            ("crm_campanhas_recall.csv",
+             ["id", "nome", "segmento", "mensagem_modelo", "status",
+              "limite_envio", "criada_por", "enviada_em", "criada_em"],
+             [(c.id, c.name, c.segment, c.message_template, c.status,
+               c.send_limit, user_name.get(c.created_by, ""), c.sent_at,
+               c.created_at) for c in recall_campaigns]),
+            ("crm_campanha_destinatarios.csv",
+             ["id", "campanha_id", "paciente_id", "paciente", "status",
+              "motivo_bloqueio", "detalhe_segmento", "enviado_em",
+              "respondeu_em", "agendamento_id", "orcamento_convertido_id",
+              "convertido_em", "criado_em"],
+             [(r.id, r.campaign_id, r.patient_id,
+               patient_name.get(r.patient_id, ""), r.status,
+               r.blocked_reason, r.detail, r.sent_at, r.responded_at,
+               r.appointment_id, r.converted_budget_id, r.converted_at,
+               r.created_at) for r in recall_recipients]),
+            ("crm_lista_espera.csv",
+             ["id", "paciente_id", "paciente", "dentista_id", "dentista",
+              "procedimento", "janela_inicio", "janela_fim", "periodo",
+              "prioridade", "status", "consentimento_encaixe",
+              "observacoes", "criada_por", "criada_em"],
+             [(e.id, e.patient_id, patient_name.get(e.patient_id, ""),
+               e.dentist_id, user_name.get(e.dentist_id, ""),
+               e.procedure, e.window_start, e.window_end,
+               e.preferred_period, e.priority, e.status,
+               e.consent_confirmed, e.notes,
+               user_name.get(e.created_by, ""), e.created_at)
+              for e in waitlist_entries]),
+            ("crm_ofertas_encaixe.csv",
+             ["id", "lista_espera_id", "paciente_id", "paciente",
+              "consulta_cancelada_id", "dentista_id", "dentista",
+              "horario_oferecido", "duracao_min", "procedimento",
+              "status", "envio_status", "envio_detalhe", "expira_em",
+              "respondido_em", "agendamento_criado_id", "criada_em"],
+             [(o.id, o.entry_id,
+               o.entry.patient_id if o.entry else None,
+               patient_name.get(o.entry.patient_id, "") if o.entry else "",
+               o.source_appointment_id, o.dentist_id,
+               user_name.get(o.dentist_id, ""), o.offered_starts_at,
+               o.duration_min, o.procedure, o.status, o.send_status,
+               o.send_detail, o.expires_at, o.responded_at,
+               o.created_appointment_id, o.created_at)
+              for o in waitlist_offers]),
             ("usuarios.csv",
              ["id", "login", "nome", "perfil", "ativo", "2fa_ativo",
               "criado_em"],
@@ -2699,6 +3040,7 @@ def create_app(db_url=None):
                            notes=request.form.get("notes", "").strip())
         db.add(appt)
         db.flush()
+        crm_mark_appointment(patient_id, appt)
         audit("criar agendamento", "appointment", appt.id)
         db.commit()
         flash("Agendamento criado.", "ok")
@@ -2710,10 +3052,18 @@ def create_app(db_url=None):
         a = db.get(Appointment, aid) or abort(404)
         status = request.form.get("status", "")
         if status in APPT_STATUS:
+            was = a.status
             a.status = status
             audit(f"agendamento {status}", "appointment", a.id)
+            offers = []
+            if status == "cancelado" and was != "cancelado":
+                # Horário abriu: oferece encaixe a quem espera.
+                offers = crm_on_cancellation(a, user_id=g.user.id)
             db.commit()
-            flash("Status atualizado.", "ok")
+            flash("Status atualizado."
+                  + (f" Encaixe oferecido a {len(offers)} paciente(s) "
+                     "da lista de espera (ver CRM → Lista de espera)."
+                     if offers else ""), "ok")
         return redirect(local_path(request.form.get("back")) or url_for(
             "agenda", dia=a.starts_at.date().isoformat()))
 
@@ -2725,9 +3075,15 @@ def create_app(db_url=None):
             Budget.created_at.desc()).limit(200)).all()
         patients_all = db.scalars(select(Patient).where(
             Patient.active).order_by(Patient.name)).all()
+        dentists = db.scalars(select(User).where(
+            User.active, User.role.in_(["dentista", "admin"])).order_by(
+            User.name)).all()
         return render_template("budgets.html", budgets=items,
                                operators=active_operators(),
-                               patients=patients_all, statuses=BUDGET_STATUS)
+                               patients=patients_all, statuses=BUDGET_STATUS,
+                               dentists=dentists, origins=CRM_ORIGINS,
+                               origin_labels=CRM_ORIGIN_LABELS,
+                               stage_labels=CRM_STAGE_LABELS)
 
     @app.post("/orcamentos/novo")
     @login_required("admin", "recepcao", "dentista")
@@ -2767,11 +3123,20 @@ def create_app(db_url=None):
         if operator_id is None:
             patient = db.get(Patient, patient_id)
             operator_id = patient.insurer_operator_id if patient else None
+        raw_dentist = request.form.get("dentist_id", "")
+        dentist = db.get(User, int(raw_dentist)) \
+            if raw_dentist.isdigit() else None
+        origin = request.form.get("origin", "balcao")
         b = Budget(patient_id=patient_id, items=items,
                    insurer_operator_id=operator_id,
+                   dentist_id=dentist.id if dentist else None,
+                   origin=origin if origin in CRM_ORIGINS else "balcao",
+                   funnel_stage="novo", stage_changed_at=_now(),
                    notes=request.form.get("notes", "").strip())
         db.add(b)
         db.flush()
+        db.add(BudgetStageEvent(budget_id=b.id, from_stage="",
+                                to_stage="novo", user_id=g.user.id))
         audit("criar orçamento", "budget", b.id)
         db.commit()
         flash(f"Orçamento criado: {fmt_money(b.total_cents)}.", "ok")
@@ -2783,8 +3148,27 @@ def create_app(db_url=None):
         b = db.get(Budget, bid) or abort(404)
         paid = db.scalar(select(func.coalesce(func.sum(
             Payment.amount_cents), 0)).where(Payment.budget_id == b.id)) or 0
-        return render_template("budget_detail.html", b=b, paid=paid,
-                               statuses=BUDGET_STATUS)
+        dentists = db.scalars(select(User).where(
+            User.active, User.role.in_(["dentista", "admin"])).order_by(
+            User.name)).all()
+        tasks = db.scalars(select(CrmTask).where(
+            CrmTask.budget_id == b.id).order_by(
+            CrmTask.status, CrmTask.due_date.is_(None),
+            CrmTask.due_date)).all()
+        history = db.scalars(select(BudgetStageEvent).where(
+            BudgetStageEvent.budget_id == b.id).order_by(
+            BudgetStageEvent.id)).all()
+        staff = db.scalars(select(User).where(User.active).order_by(
+            User.name)).all()
+        return render_template(
+            "budget_detail.html", b=b, paid=paid, statuses=BUDGET_STATUS,
+            stage=crm_stage_of(b), stages=CRM_STAGES,
+            stage_labels=CRM_STAGE_LABELS, days_in_stage=crm_days_in_stage(b),
+            is_stale=crm_is_stale(b), lost_reasons=CRM_LOST_REASONS,
+            lost_reason_labels=CRM_LOST_REASON_LABELS,
+            origins=CRM_ORIGINS, origin_labels=CRM_ORIGIN_LABELS,
+            dentists=dentists, tasks=tasks, history=history, staff=staff,
+            can_operate_crm=g.user.role in ("admin", "recepcao"))
 
     @app.post("/orcamentos/<int:bid>/status")
     @login_required("admin", "recepcao", "dentista")
@@ -2792,6 +3176,10 @@ def create_app(db_url=None):
         b = db.get(Budget, bid) or abort(404)
         if request.form.get("status") in BUDGET_STATUS:
             b.status = request.form["status"]
+            # Status legado e etapa do funil andam juntos.
+            crm_set_stage(b, CRM_STAGE_FROM_STATUS[b.status],
+                          user_id=g.user.id)
+            b.status = request.form["status"]  # preserva expirado etc.
             audit(f"orçamento {b.status}", "budget", b.id)
             db.commit()
         return redirect(url_for("budget_detail", bid=b.id))
@@ -5418,6 +5806,961 @@ def create_app(db_url=None):
               "ok")
         return redirect(url_for("insurance_glosas"))
 
+    # ---------------- CRM (Bloco 4) ----------------
+    # Recepção/admin operam; dentista só vê o funil dos próprios
+    # orçamentos (dentist_id = ele) — valores ele já vê em Orçamentos,
+    # mas campanha/lista de espera/tarefas dos outros não são dele.
+    # Financeiro não opera CRM (já tem financeiro/Pix/conciliação).
+    CRM_ROLES = ("admin", "recepcao")
+    CRM_FUNIL_ROLES = ("admin", "recepcao", "dentista")
+
+    def _cfg_int(name, default, lo=0, hi=100000):
+        try:
+            return max(lo, min(hi, int(app.config.get(name) or default)))
+        except (TypeError, ValueError):
+            return default
+
+    def crm_stage_of(budget):
+        return (budget.funnel_stage
+                or CRM_STAGE_FROM_STATUS.get(budget.status, "novo"))
+
+    def crm_days_in_stage(budget):
+        since = budget.stage_changed_at or budget.created_at
+        return max(0, (_now() - since).days) if since else 0
+
+    def crm_is_stale(budget):
+        return (crm_stage_of(budget) in CRM_OPEN_STAGES
+                and crm_days_in_stage(budget)
+                > _cfg_int("CRM_STALE_BUDGET_DAYS", 7, 0, 3650))
+
+    def crm_mark_response(patient_id):
+        """Paciente respondeu no WhatsApp: marca o recall recente."""
+        if not patient_id:
+            return
+        cutoff = _now() - timedelta(
+            days=_cfg_int("CRM_RECALL_RESPONSE_DAYS", 30, 1, 3650))
+        rec = db.scalar(select(RecallRecipient).where(
+            RecallRecipient.patient_id == patient_id,
+            RecallRecipient.status.in_(["enviado", "simulado"]),
+            RecallRecipient.sent_at >= cutoff).order_by(
+            RecallRecipient.id.desc()))
+        if rec:
+            rec.status = "respondeu"
+            rec.responded_at = _now()
+
+    def crm_mark_appointment(patient_id, appt):
+        if not patient_id or not appt:
+            return
+        cutoff = _now() - timedelta(
+            days=_cfg_int("CRM_RECALL_RESPONSE_DAYS", 30, 1, 3650))
+        rec = db.scalar(select(RecallRecipient).where(
+            RecallRecipient.patient_id == patient_id,
+            RecallRecipient.status.in_(["enviado", "simulado", "respondeu"]),
+            RecallRecipient.sent_at >= cutoff).order_by(
+            RecallRecipient.id.desc()))
+        if rec:
+            rec.status = "agendou"
+            rec.appointment_id = appt.id
+            if not rec.responded_at:
+                rec.responded_at = _now()
+
+    def crm_mark_conversion(patient_id, budget):
+        if not patient_id or not budget:
+            return
+        cutoff = _now() - timedelta(
+            days=_cfg_int("CRM_RECALL_RESPONSE_DAYS", 30, 1, 3650))
+        rec = db.scalar(select(RecallRecipient).where(
+            RecallRecipient.patient_id == patient_id,
+            RecallRecipient.status.in_(
+                ["enviado", "simulado", "respondeu", "agendou"]),
+            RecallRecipient.sent_at >= cutoff).order_by(
+            RecallRecipient.id.desc()))
+        if rec:
+            rec.status = "converteu"
+            rec.converted_budget_id = budget.id
+            rec.converted_at = _now()
+
+    def crm_set_stage(budget, stage, user_id=None, lost_reason="",
+                      lost_reason_text="", reason=""):
+        """Move a etapa, sincroniza o status legado e grava histórico.
+        Quem chama faz o commit. Retorna True se mudou."""
+        if stage not in CRM_STAGES:
+            return False
+        old = crm_stage_of(budget)
+        budget.funnel_stage = stage
+        budget.status = CRM_STATUS_FROM_STAGE[stage]
+        if stage == "perdido":
+            budget.lost_reason = (lost_reason if lost_reason
+                                  in CRM_LOST_REASONS else "outro")
+            budget.lost_reason_text = (lost_reason_text or "")[:1000]
+        elif stage != "perdido":
+            budget.lost_reason = ""
+            budget.lost_reason_text = ""
+        if old == stage:
+            return False
+        budget.stage_changed_at = _now()
+        db.add(BudgetStageEvent(
+            budget_id=budget.id, from_stage=old, to_stage=stage,
+            reason=(reason or budget.lost_reason or "")[:255],
+            user_id=user_id))
+        if stage in ("aprovado", "concluido"):
+            crm_mark_conversion(budget.patient_id, budget)
+        return True
+
+    def crm_patient_block_reason(patient):
+        """Motivo para NÃO enviar recall, ou '' se pode enviar.
+        Consentimento do paciente + opt-out da conversa, sempre."""
+        if not patient.active:
+            return "paciente inativo"
+        if not normalize_phone_br(patient.phone):
+            return "sem telefone/WhatsApp cadastrado"
+        if not patient.consent_contact:
+            return "sem consentimento de contato registrado"
+        conv = db.scalar(select(WaConversation).where(
+            (WaConversation.patient_id == patient.id)
+            | (WaConversation.phone
+               == normalize_phone_br(patient.phone))))
+        if conv and conv.opt_out:
+            return "opt-out no WhatsApp (pediu para não receber)"
+        return ""
+
+    def _months_ago(today, months):
+        year, month = today.year, today.month - months
+        while month <= 0:
+            month += 12
+            year -= 1
+        day = min(today.day, [31, 29 if year % 4 == 0
+                              and (year % 100 != 0 or year % 400 == 0)
+                              else 28, 31, 30, 31, 30, 31, 31, 30, 31,
+                              30, 31][month - 1])
+        return date(year, month, day)
+
+    def crm_segments():
+        """Segmentos calculados: {chave: [(paciente, detalhe), ...]}.
+        Inclui quem está sem consentimento/opt-out (a tela mostra e o
+        envio bloqueia com registro) — esconder esconderia o problema
+        da base de consentimento."""
+        today = date.today()
+        patients = db.scalars(select(Patient).where(
+            Patient.active).order_by(Patient.name)).all()
+        appts = db.scalars(select(Appointment)).all()
+        budgets = db.scalars(select(Budget).order_by(
+            Budget.created_at)).all()
+        future_patients = {a.patient_id for a in appts
+                           if a.status in ("agendado", "confirmado")
+                           and a.starts_at.date() >= today}
+        last_attended = {}
+        last_no_show = {}
+        for a in appts:
+            if a.status == "atendido" and a.starts_at.date() <= today:
+                if (a.patient_id not in last_attended
+                        or a.starts_at > last_attended[a.patient_id]):
+                    last_attended[a.patient_id] = a.starts_at
+            if a.status == "faltou" and a.starts_at < datetime.now():
+                if (a.patient_id not in last_no_show
+                        or a.starts_at > last_no_show[a.patient_id]):
+                    last_no_show[a.patient_id] = a.starts_at
+        recall_cutoff = _months_ago(
+            today, _cfg_int("CRM_RECALL_MONTHS", 6, 1, 120))
+        no_show_cutoff = today - timedelta(
+            days=_cfg_int("CRM_NO_SHOW_DAYS", 30, 1, 3650))
+        birthday_days = _cfg_int("CRM_BIRTHDAY_DAYS", 7, 0, 366)
+        segments = {key: [] for key in CRM_SEGMENTS}
+        approved_no_appt = {}
+        stale_budget = {}
+        for b in budgets:
+            if crm_stage_of(b) == "aprovado":
+                approved_no_appt.setdefault(b.patient_id, b)
+            if crm_is_stale(b):
+                stale_budget.setdefault(b.patient_id, b)
+        for p in patients:
+            last = last_attended.get(p.id)
+            if (last and last.date() <= recall_cutoff
+                    and p.id not in future_patients):
+                segments["ultima_visita"].append(
+                    (p, f"última visita em {last:%d/%m/%Y}"))
+            if p.id in approved_no_appt and p.id not in future_patients:
+                b = approved_no_appt[p.id]
+                segments["tratamento_incompleto"].append(
+                    (p, f"orçamento #{b.id} aprovado "
+                        f"({fmt_money(b.total_cents)}) sem agendamento"))
+            if p.id in stale_budget:
+                b = stale_budget[p.id]
+                segments["orcamento_parado"].append(
+                    (p, f"orçamento #{b.id} em "
+                        f"{CRM_STAGE_LABELS[crm_stage_of(b)]} há "
+                        f"{crm_days_in_stage(b)} dia(s)"))
+            falta = last_no_show.get(p.id)
+            if (falta and falta.date() >= no_show_cutoff
+                    and p.id not in future_patients
+                    and not (last and last > falta)):
+                segments["falta_recente"].append(
+                    (p, f"faltou em {falta:%d/%m/%Y} e não remarcou"))
+            if p.birth_date:
+                for year in (today.year, today.year + 1):
+                    try:
+                        bday = p.birth_date.replace(year=year)
+                    except ValueError:  # 29/02 em ano não bissexto
+                        bday = date(year, 2, 28)
+                    if today <= bday <= today + timedelta(
+                            days=birthday_days):
+                        segments["aniversario"].append(
+                            (p, f"aniversário em {bday:%d/%m}"))
+                        break
+        return segments
+
+    def crm_campaign_metrics(campaign):
+        counts = {status: 0 for status in CRM_RECIPIENT_STATUS}
+        for r in campaign.recipients:
+            counts[r.status] = counts.get(r.status, 0) + 1
+        sent = sum(counts[s] for s in
+                   ("enviado", "simulado", "respondeu", "agendou",
+                    "converteu"))
+        responded = sum(counts[s] for s in
+                        ("respondeu", "agendou", "converteu"))
+        booked = counts["agendou"] + counts["converteu"]
+        return {"counts": counts, "total": len(campaign.recipients),
+                "sent": sent, "responded": responded, "booked": booked,
+                "converted": counts["converteu"],
+                "response_rate": (round(100 * responded / sent)
+                                  if sent else 0),
+                "booking_rate": (round(100 * booked / sent) if sent else 0)}
+
+    def crm_render_message(template, patient):
+        first = patient.name.split()[0] if patient.name else ""
+        return (template.replace("{nome}", first)
+                .replace("{clinica}", app.config["CLINIC_NAME"]))
+
+    def crm_send_campaign(campaign, rows, user_id=None):
+        """Envia (ou simula/bloqueia com registro) para cada paciente
+        do segmento até o limite da campanha. Quem chama commita."""
+        for patient, detail in rows[:campaign.send_limit]:
+            rec = RecallRecipient(campaign_id=campaign.id,
+                                  patient_id=patient.id, detail=detail[:255])
+            db.add(rec)
+            db.flush()
+            blocked = crm_patient_block_reason(patient)
+            if blocked:
+                rec.status = "bloqueado"
+                rec.blocked_reason = blocked
+                continue
+            conv = wa_get_conversation(patient.phone, patient.name)
+            if conv.opt_out:
+                rec.status = "bloqueado"
+                rec.blocked_reason = ("opt-out no WhatsApp (pediu para "
+                                      "não receber)")
+                continue
+            body = crm_render_message(campaign.message_template, patient)
+            sender = wa_sender()
+            if (sender.configured and sender.needs_window
+                    and not conv.in_24h_window):
+                template = app.config.get("WHATSAPP_TEMPLATE_RECALL", "")
+                if not template:
+                    rec.status = "bloqueado"
+                    rec.blocked_reason = (
+                        "fora da janela de 24h da Cloud API e sem "
+                        "template de recall aprovado "
+                        "(WHATSAPP_TEMPLATE_RECALL)")
+                    continue
+                try:
+                    result = sender.send_template(
+                        conv.phone, template,
+                        app.config["WHATSAPP_TEMPLATE_LANG"],
+                        [patient.name.split()[0],
+                         app.config["CLINIC_NAME"]])
+                except Exception as exc:
+                    result = {"status": "falhou", "wamid": None}
+                    rec.blocked_reason = str(exc)[:255]
+                msg = wa_record_out(conv, body, result, kind="template",
+                                    intent="recall", sent_by=user_id)
+            else:
+                msg = wa_send_text(conv, body, intent="recall",
+                                   sent_by=user_id)
+            rec.wa_message_id = msg.id
+            rec.sent_at = _now()
+            rec.status = {"simulada": "simulado", "enviada": "enviado",
+                          "falhou": "falhou"}.get(msg.status, "enviado")
+            if rec.status == "falhou" and not rec.blocked_reason:
+                rec.blocked_reason = "falha no envio pelo WhatsApp"
+        campaign.sent_at = _now()
+        return crm_campaign_metrics(campaign)
+
+    # ---- lista de espera / encaixe ----
+    def _period_matches(period, starts_at):
+        if period == "manha":
+            return starts_at.hour < 12
+        if period == "tarde":
+            return 12 <= starts_at.hour < 18
+        if period == "noite":
+            return starts_at.hour >= 18
+        return True
+
+    def _procedure_matches(wanted, offered):
+        wanted = _strip_accents((wanted or "").strip().lower())
+        offered = _strip_accents((offered or "").strip().lower())
+        return (not wanted or not offered or wanted in offered
+                or offered in wanted)
+
+    def waitlist_candidates(appt):
+        """Candidatos compatíveis com o horário que abriu, melhor
+        primeiro (prioridade, depois quem espera há mais tempo)."""
+        rank = {name: i for i, name in enumerate(WAITLIST_PRIORITIES)}
+        entries = db.scalars(select(WaitlistEntry).where(
+            WaitlistEntry.status == "aguardando")).all()
+        compatible = []
+        for e in entries:
+            if e.patient_id == appt.patient_id or not e.patient.active:
+                continue
+            if e.dentist_id and e.dentist_id != appt.dentist_id:
+                continue
+            if e.window_start and appt.starts_at < e.window_start:
+                continue
+            if e.window_end and appt.starts_at > e.window_end:
+                continue
+            if not _period_matches(e.preferred_period, appt.starts_at):
+                continue
+            if not _procedure_matches(e.procedure, appt.procedure):
+                continue
+            compatible.append(e)
+        compatible.sort(key=lambda e: (-rank.get(e.priority, 1),
+                                       e.created_at or _now(), e.id))
+        return compatible
+
+    def crm_expire_offers():
+        """Expira ofertas vencidas (preguiçoso: roda ao abrir o CRM,
+        ao responder no WhatsApp e pelo comando de cron)."""
+        expired = db.scalars(select(WaitlistOffer).where(
+            WaitlistOffer.status == "pendente",
+            WaitlistOffer.expires_at.is_not(None),
+            WaitlistOffer.expires_at < _now())).all()
+        for offer in expired:
+            offer.status = "expirada"
+            offer.responded_at = offer.responded_at or _now()
+            entry = offer.entry
+            others = [o for o in entry.offers
+                      if o.id != offer.id and o.status == "pendente"]
+            if entry.status == "ofertado" and not others:
+                entry.status = "aguardando"
+            audit("oferta de encaixe expirada", "waitlist_offer", offer.id)
+        return len(expired)
+
+    def crm_create_offer(entry, starts_at, duration_min, dentist_id,
+                         procedure="", source_appointment_id=None,
+                         created_by=None):
+        """Cria a oferta e tenta avisar por WhatsApp (respeita opt-out
+        e o consentimento específico do encaixe). Não commita."""
+        hours = _cfg_int("CRM_WAITLIST_OFFER_HOURS", 4, 1, 24 * 30)
+        offer = WaitlistOffer(
+            entry_id=entry.id, source_appointment_id=source_appointment_id,
+            dentist_id=dentist_id, offered_starts_at=starts_at,
+            duration_min=duration_min or 30,
+            procedure=procedure or entry.procedure,
+            expires_at=_now() + timedelta(hours=hours),
+            created_by=created_by)
+        db.add(offer)
+        db.flush()
+        entry.status = "ofertado"
+        patient = entry.patient
+        dentist = db.get(User, dentist_id) if dentist_id else None
+        body = (f"Olá, {patient.name.split()[0]}! Aqui é da "
+                f"{app.config['CLINIC_NAME']}. Abriu um horário de "
+                f"encaixe: {starts_at:%d/%m às %H:%M}"
+                + (f" com {dentist.name}" if dentist else "")
+                + (f" ({offer.procedure})" if offer.procedure else "")
+                + f". A oferta vale até {fmt_localtime(offer.expires_at)}"
+                " e é por ordem de resposta. Quer esse horário? "
+                "Responda *ACEITAR ENCAIXE* para confirmar ou "
+                "*RECUSAR ENCAIXE* para continuar na lista de espera. "
+                "Se preferir, responda *atendente* que nossa equipe "
+                "ajuda.")
+        if not entry.consent_confirmed:
+            offer.send_status = "bloqueada"
+            offer.send_detail = ("sem confirmação de que o paciente pediu "
+                                 "contato para encaixe; confirmar "
+                                 "manualmente pela recepção")
+        elif not normalize_phone_br(patient.phone):
+            offer.send_status = "bloqueada"
+            offer.send_detail = "sem telefone/WhatsApp cadastrado"
+        else:
+            conv = wa_get_conversation(patient.phone, patient.name)
+            sender = wa_sender()
+            if conv.opt_out:
+                offer.send_status = "bloqueada"
+                offer.send_detail = ("opt-out no WhatsApp; confirmar "
+                                     "manualmente se o paciente procurar")
+            elif (sender.configured and sender.needs_window
+                    and not conv.in_24h_window):
+                offer.send_status = "bloqueada"
+                offer.send_detail = ("fora da janela de 24h da Cloud API "
+                                     "sem template de encaixe; recepção "
+                                     "confirma manualmente")
+                wa_record_out(conv, body, {"status": "pendente",
+                                           "wamid": None},
+                              intent="encaixe", sent_by=created_by)
+            else:
+                msg = wa_send_text(conv, body, intent="encaixe",
+                                   sent_by=created_by)
+                offer.send_status = {"simulada": "simulada",
+                                     "enviada": "enviada",
+                                     "falhou": "falhou"}.get(
+                                         msg.status, "enviada")
+                if offer.send_status == "falhou":
+                    offer.send_detail = "falha no envio pelo WhatsApp"
+        audit("ofertar encaixe", "waitlist_offer", offer.id,
+              details=f"paciente={patient.id} "
+                      f"horario={starts_at:%Y-%m-%d %H:%M} "
+                      f"envio={offer.send_status}",
+              user_id=created_by)
+        return offer
+
+    def crm_on_cancellation(appt, user_id=None):
+        """Consulta cancelada abre horário: oferece aos primeiros da
+        lista compatíveis (limite por env). Não commita."""
+        if not appt or appt.starts_at <= datetime.now():
+            return []
+        candidates = waitlist_candidates(appt)
+        limit = _cfg_int("CRM_WAITLIST_OFFER_LIMIT", 3, 0, 20)
+        offers = [crm_create_offer(
+            entry, appt.starts_at, appt.duration_min, appt.dentist_id,
+            procedure=appt.procedure or entry.procedure,
+            source_appointment_id=appt.id, created_by=user_id)
+            for entry in candidates[:limit]]
+        if offers:
+            audit("encaixe oferecido por cancelamento", "appointment",
+                  appt.id,
+                  details=f"{len(offers)} oferta(s) de "
+                          f"{len(candidates)} candidato(s) compatível(is)",
+                  user_id=user_id)
+        return offers
+
+    def crm_accept_offer(offer, via="manual", user_id=None):
+        """Aceite (WhatsApp ou recepção): cria o agendamento e tira da
+        lista. Retorna (ok, mensagem, agendamento_ou_None)."""
+        crm_expire_offers()
+        if offer.status != "pendente":
+            return False, (f"Esta oferta já está {offer.status}; "
+                           "a recepção pode oferecer outro horário."), None
+        entry = offer.entry
+        if offer.offered_starts_at <= datetime.now():
+            offer.status = "expirada"
+            if entry.status == "ofertado":
+                entry.status = "aguardando"
+            return False, "Esse horário já passou.", None
+        ends = offer.offered_starts_at + timedelta(
+            minutes=offer.duration_min or 30)
+        conflict = None
+        if offer.dentist_id:
+            for a in db.scalars(select(Appointment).where(
+                    Appointment.dentist_id == offer.dentist_id,
+                    Appointment.status.notin_(["cancelado", "faltou"]),
+                    Appointment.starts_at < ends,
+                    Appointment.starts_at
+                    >= offer.offered_starts_at - timedelta(hours=8))):
+                if a.ends_at > offer.offered_starts_at:
+                    conflict = a
+                    break
+        if conflict:
+            offer.status = "cancelada"
+            offer.send_detail = "horário preenchido por outro paciente"
+            if entry.status == "ofertado":
+                entry.status = "aguardando"
+            return False, ("Esse horário acabou de ser preenchido. "
+                           "Você continua na lista de espera e chamamos "
+                           "no próximo encaixe."), None
+        appt = Appointment(
+            patient_id=entry.patient_id, dentist_id=offer.dentist_id,
+            starts_at=offer.offered_starts_at,
+            duration_min=offer.duration_min or 30,
+            procedure=offer.procedure or entry.procedure,
+            status="confirmado",
+            notes=f"Encaixe da lista de espera (oferta #{offer.id}, "
+                  f"aceite via {via})")
+        db.add(appt)
+        db.flush()
+        offer.status = "aceita"
+        offer.responded_at = _now()
+        offer.created_appointment_id = appt.id
+        entry.status = "agendado"
+        # Mesmo horário oferecido a outros / outras ofertas do paciente:
+        # encerram aqui, com registro.
+        for other in db.scalars(select(WaitlistOffer).where(
+                WaitlistOffer.status == "pendente",
+                WaitlistOffer.id != offer.id)):
+            same_slot = (offer.source_appointment_id
+                         and other.source_appointment_id
+                         == offer.source_appointment_id) or (
+                             other.offered_starts_at
+                             == offer.offered_starts_at
+                             and other.dentist_id == offer.dentist_id)
+            if same_slot or other.entry_id == entry.id:
+                other.status = "cancelada"
+                other.send_detail = "horário preenchido"
+                if (other.entry_id != entry.id
+                        and other.entry.status == "ofertado"):
+                    other.entry.status = "aguardando"
+        crm_mark_appointment(entry.patient_id, appt)
+        audit("aceitar encaixe", "waitlist_offer", offer.id,
+              details=f"via={via} agendamento={appt.id}", user_id=user_id)
+        return True, (f"Encaixe confirmado para "
+                      f"{appt.starts_at:%d/%m às %H:%M}. "
+                      "Chegue uns 10 minutos antes, por favor."), appt
+
+    def crm_refuse_offer(offer, via="manual", user_id=None):
+        crm_expire_offers()
+        if offer.status != "pendente":
+            return False
+        offer.status = "recusada"
+        offer.responded_at = _now()
+        entry = offer.entry
+        others = [o for o in entry.offers
+                  if o.id != offer.id and o.status == "pendente"]
+        if entry.status == "ofertado" and not others:
+            entry.status = "aguardando"
+        audit("recusar encaixe", "waitlist_offer", offer.id,
+              details=f"via={via}", user_id=user_id)
+        return True
+
+    app.extensions["crm_expire_offers"] = crm_expire_offers
+
+    def crm_conversion(budgets):
+        """Conversão: orçamento que chegou a aprovado/concluído (pelo
+        histórico ou pela etapa atual, p/ legado sem histórico)."""
+        ids = [b.id for b in budgets]
+        converted_ids = set()
+        if ids:
+            converted_ids = set(db.scalars(select(
+                BudgetStageEvent.budget_id).where(
+                BudgetStageEvent.budget_id.in_(ids),
+                BudgetStageEvent.to_stage.in_(["aprovado", "concluido"]))))
+        converted = [b for b in budgets
+                     if b.id in converted_ids
+                     or crm_stage_of(b) in ("aprovado", "concluido")]
+        return {"total": len(budgets), "converted": len(converted),
+                "rate": (round(100 * len(converted) / len(budgets))
+                         if budgets else 0),
+                "value_total": sum(b.total_cents for b in budgets),
+                "value_converted": sum(b.total_cents for b in converted)}
+
+    # ---- telas/rotas do CRM ----
+    @app.route("/crm")
+    @login_required(*CRM_ROLES)
+    def crm_home():
+        crm_expire_offers()
+        db.commit()
+        segments = crm_segments()
+        segment_rows = []
+        for key in CRM_SEGMENTS:
+            rows = segments[key]
+            blocked = sum(1 for p, _d in rows
+                          if crm_patient_block_reason(p))
+            segment_rows.append({
+                "key": key, "label": CRM_SEGMENT_LABELS[key],
+                "rows": rows, "total": len(rows),
+                "eligible": len(rows) - blocked, "blocked": blocked})
+        campaigns = db.scalars(select(RecallCampaign).order_by(
+            RecallCampaign.id.desc()).limit(30)).all()
+        campaign_rows = [(c, crm_campaign_metrics(c)) for c in campaigns]
+        stale = [b for b in db.scalars(select(Budget)).all()
+                 if crm_is_stale(b)]
+        overdue_tasks = db.scalars(select(CrmTask).where(
+            CrmTask.status == "aberta",
+            CrmTask.due_date.is_not(None),
+            CrmTask.due_date < date.today()).order_by(
+            CrmTask.due_date)).all()
+        waiting = db.scalar(select(func.count(WaitlistEntry.id)).where(
+            WaitlistEntry.status.in_(["aguardando", "ofertado"]))) or 0
+        return render_template(
+            "crm.html", segment_rows=segment_rows,
+            campaign_rows=campaign_rows, stale=stale,
+            overdue_tasks=overdue_tasks, waiting=waiting,
+            default_message=CRM_DEFAULT_RECALL_MESSAGE,
+            campaign_max=_cfg_int("CRM_CAMPAIGN_MAX", 50, 1, 10000),
+            stale_days=_cfg_int("CRM_STALE_BUDGET_DAYS", 7, 0, 3650),
+            recall_months=_cfg_int("CRM_RECALL_MONTHS", 6, 1, 120),
+            wa_mode=wa_sender().mode)
+
+    @app.post("/crm/campanhas")
+    @login_required(*CRM_ROLES)
+    def crm_campaign_new():
+        segment = request.form.get("segment", "")
+        message = request.form.get("message_template", "").strip()
+        name = request.form.get("name", "").strip()
+        if segment not in CRM_SEGMENTS:
+            flash("Escolha um segmento válido.", "erro")
+            return redirect(url_for("crm_home"))
+        if not message:
+            flash("Escreva a mensagem da campanha.", "erro")
+            return redirect(url_for("crm_home"))
+        # Guardrail: campanha não fecha preço nem promete diagnóstico.
+        if "R$" in message:
+            flash("A mensagem não pode fechar preço (R$): valor só após "
+                  "avaliação. Tire o preço e tente de novo.", "erro")
+            return redirect(url_for("crm_home"))
+        cap = _cfg_int("CRM_CAMPAIGN_MAX", 50, 1, 10000)
+        try:
+            limit = int(request.form.get("send_limit") or cap)
+        except ValueError:
+            limit = cap
+        limit = max(1, min(cap, limit))
+        rows = crm_segments()[segment]
+        if not rows:
+            flash("Segmento vazio: ninguém para chamar agora.", "erro")
+            return redirect(url_for("crm_home"))
+        campaign = RecallCampaign(
+            name=name or f"Recall — {CRM_SEGMENT_LABELS[segment]}",
+            segment=segment, message_template=message, send_limit=limit,
+            created_by=g.user.id)
+        db.add(campaign)
+        db.flush()
+        metrics = crm_send_campaign(campaign, rows, user_id=g.user.id)
+        audit("enviar campanha recall", "recall_campaign", campaign.id,
+              details=f"segmento={segment} enviados={metrics['sent']} "
+                      f"bloqueados={metrics['counts']['bloqueado']} "
+                      f"falhas={metrics['counts']['falhou']}")
+        db.commit()
+        flash(f"Campanha registrada: {metrics['sent']} enviada(s)"
+              + (" (simulada, sem credencial WhatsApp)"
+                 if metrics["counts"]["simulado"] else "")
+              + f", {metrics['counts']['bloqueado']} bloqueada(s) "
+                "(sem consentimento/opt-out/janela), "
+              f"{metrics['counts']['falhou']} falha(s).", "ok")
+        return redirect(url_for("crm_campaign_detail", cid=campaign.id))
+
+    @app.route("/crm/campanhas/<int:cid>")
+    @login_required(*CRM_ROLES)
+    def crm_campaign_detail(cid):
+        campaign = db.get(RecallCampaign, cid) or abort(404)
+        return render_template(
+            "crm_campanha.html", campaign=campaign,
+            metrics=crm_campaign_metrics(campaign),
+            segment_label=CRM_SEGMENT_LABELS.get(campaign.segment,
+                                                 campaign.segment))
+
+    @app.post("/crm/campanhas/<int:cid>/destinatario/<int:rid>/status")
+    @login_required(*CRM_ROLES)
+    def crm_recipient_status(cid, rid):
+        rec = db.get(RecallRecipient, rid) or abort(404)
+        if rec.campaign_id != cid:
+            abort(404)
+        status = request.form.get("status", "")
+        if status in ("respondeu", "agendou", "converteu"):
+            rec.status = status
+            if status == "respondeu" and not rec.responded_at:
+                rec.responded_at = _now()
+            if status == "converteu" and not rec.converted_at:
+                rec.converted_at = _now()
+            audit(f"recall destinatário {status}", "recall_recipient",
+                  rec.id)
+            db.commit()
+            flash("Registro do paciente atualizado.", "ok")
+        return redirect(url_for("crm_campaign_detail", cid=cid))
+
+    @app.route("/crm/funil")
+    @login_required(*CRM_FUNIL_ROLES)
+    def crm_funil():
+        crm_expire_offers()
+        db.commit()
+        budgets = db.scalars(select(Budget).order_by(
+            Budget.created_at.desc())).all()
+        if g.user.role == "dentista":
+            budgets = [b for b in budgets if b.dentist_id == g.user.id]
+        columns = []
+        for stage in CRM_STAGES:
+            items = [b for b in budgets if crm_stage_of(b) == stage]
+            columns.append({
+                "stage": stage, "label": CRM_STAGE_LABELS[stage],
+                "budgets": items,
+                "total_cents": sum(b.total_cents for b in items)})
+        # Conversão por período (padrão: últimos 90 dias) / dentista /
+        # origem, respeitando o escopo do dentista.
+        def _parse_day(name, fallback):
+            try:
+                return date.fromisoformat(request.args.get(name, ""))
+            except ValueError:
+                return fallback
+        end_day = _parse_day("ate", date.today())
+        start_day = _parse_day("de", end_day - timedelta(days=90))
+        period = [b for b in budgets
+                  if start_day <= b.created_at.date() <= end_day]
+        dentists = db.scalars(select(User).where(
+            User.active, User.role.in_(["dentista", "admin"])).order_by(
+            User.name)).all()
+        by_dentist = []
+        for d in dentists:
+            own = [b for b in period if b.dentist_id == d.id]
+            if own:
+                by_dentist.append((d.name, crm_conversion(own)))
+        no_dentist = [b for b in period if not b.dentist_id]
+        if no_dentist:
+            by_dentist.append(("(sem dentista)", crm_conversion(no_dentist)))
+        by_origin = []
+        for origin in CRM_ORIGINS:
+            own = [b for b in period if (b.origin or "balcao") == origin]
+            if own:
+                by_origin.append((CRM_ORIGIN_LABELS[origin],
+                                  crm_conversion(own)))
+        tasks_stmt = select(CrmTask).where(
+            CrmTask.status == "aberta").order_by(
+            CrmTask.due_date.is_(None), CrmTask.due_date, CrmTask.id)
+        tasks = db.scalars(tasks_stmt).all()
+        if g.user.role == "dentista":
+            own_budget_ids = {b.id for b in budgets}
+            tasks = [t for t in tasks if t.assigned_to == g.user.id
+                     or t.budget_id in own_budget_ids]
+        stale = [b for b in budgets if crm_is_stale(b)]
+        staff = db.scalars(select(User).where(User.active).order_by(
+            User.name)).all()
+        # Oportunidades nascidas no WhatsApp (incremento anterior)
+        # entram no funil como pré-orçamento: recepção avalia, cria o
+        # orçamento com origem whatsapp e ele segue nas etapas acima.
+        opportunities = []
+        if g.user.role in CRM_ROLES:
+            opportunities = db.scalars(select(WaOpportunity).where(
+                WaOpportunity.status.notin_(["aprovado", "perdido"]))
+                .order_by(WaOpportunity.follow_up_date.is_(None),
+                          WaOpportunity.follow_up_date,
+                          WaOpportunity.id.desc())).all()
+        return render_template(
+            "crm_funil.html", columns=columns, stages=CRM_STAGES,
+            opportunities=opportunities,
+            stage_labels=CRM_STAGE_LABELS,
+            lost_reasons=CRM_LOST_REASONS,
+            lost_reason_labels=CRM_LOST_REASON_LABELS,
+            days_in_stage=crm_days_in_stage, is_stale=crm_is_stale,
+            stale=stale, stale_days=_cfg_int(
+                "CRM_STALE_BUDGET_DAYS", 7, 0, 3650),
+            conversion=crm_conversion(period), by_dentist=by_dentist,
+            by_origin=by_origin, start_day=start_day, end_day=end_day,
+            tasks=tasks, staff=staff, budgets=budgets,
+            can_operate=g.user.role in CRM_ROLES)
+
+    @app.post("/crm/orcamentos/<int:bid>/etapa")
+    @login_required(*CRM_ROLES)
+    def crm_budget_stage(bid):
+        budget = db.get(Budget, bid) or abort(404)
+        stage = request.form.get("stage", "")
+        if stage not in CRM_STAGES:
+            flash("Etapa inválida.", "erro")
+            return redirect(local_path(request.form.get("back"))
+                            or url_for("crm_funil"))
+        lost_reason = request.form.get("lost_reason", "")
+        if stage == "perdido" and lost_reason not in CRM_LOST_REASONS:
+            flash("Informe o motivo da perda para mover para Perdido.",
+                  "erro")
+            return redirect(local_path(request.form.get("back"))
+                            or url_for("crm_funil"))
+        changed = crm_set_stage(
+            budget, stage, user_id=g.user.id, lost_reason=lost_reason,
+            lost_reason_text=request.form.get("lost_reason_text", ""))
+        audit(f"funil orçamento {stage}", "budget", budget.id,
+              details=(f"motivo={budget.lost_reason}"
+                       if stage == "perdido" else ""))
+        db.commit()
+        flash(f"Orçamento #{budget.id} em "
+              f"{CRM_STAGE_LABELS[stage]}"
+              + ("." if changed else " (já estava nessa etapa)."), "ok")
+        return redirect(local_path(request.form.get("back"))
+                        or url_for("crm_funil"))
+
+    @app.post("/crm/orcamentos/<int:bid>/dados")
+    @login_required(*CRM_ROLES)
+    def crm_budget_data(bid):
+        budget = db.get(Budget, bid) or abort(404)
+        raw_dentist = request.form.get("dentist_id", "")
+        if raw_dentist:
+            dentist = db.get(User, int(raw_dentist)) \
+                if raw_dentist.isdigit() else None
+            budget.dentist_id = dentist.id if dentist else None
+        else:
+            budget.dentist_id = None
+        origin = request.form.get("origin", "")
+        if origin in CRM_ORIGINS:
+            budget.origin = origin
+        audit("crm dados orçamento", "budget", budget.id,
+              details=f"dentista={budget.dentist_id} "
+                      f"origem={budget.origin}")
+        db.commit()
+        flash("Dentista/origem do orçamento atualizados.", "ok")
+        return redirect(local_path(request.form.get("back"))
+                        or url_for("budget_detail", bid=bid))
+
+    @app.post("/crm/tarefas")
+    @login_required(*CRM_ROLES)
+    def crm_task_new():
+        title = request.form.get("title", "").strip()
+        if not title:
+            flash("Descreva a tarefa/follow-up.", "erro")
+            return redirect(local_path(request.form.get("back"))
+                            or url_for("crm_funil"))
+        def _opt_id(name, model):
+            raw = request.form.get(name, "")
+            if raw.isdigit():
+                obj = db.get(model, int(raw))
+                return obj.id if obj else None
+            return None
+        budget_id = _opt_id("budget_id", Budget)
+        patient_id = _opt_id("patient_id", Patient)
+        if budget_id and not patient_id:
+            patient_id = db.get(Budget, budget_id).patient_id
+        try:
+            due = date.fromisoformat(request.form.get("due_date", ""))
+        except ValueError:
+            due = None
+        task = CrmTask(title=title[:200], budget_id=budget_id,
+                       patient_id=patient_id,
+                       assigned_to=_opt_id("assigned_to", User),
+                       due_date=due, notes=request.form.get(
+                           "notes", "").strip(),
+                       created_by=g.user.id)
+        db.add(task)
+        db.flush()
+        audit("criar tarefa crm", "crm_task", task.id)
+        db.commit()
+        flash("Tarefa registrada.", "ok")
+        return redirect(local_path(request.form.get("back"))
+                        or url_for("crm_funil"))
+
+    @app.post("/crm/tarefas/<int:tid>/<acao>")
+    @login_required(*CRM_ROLES)
+    def crm_task_action(tid, acao):
+        task = db.get(CrmTask, tid) or abort(404)
+        if acao == "concluir":
+            task.status = "concluida"
+            task.completed_at = _now()
+        elif acao == "cancelar":
+            task.status = "cancelada"
+        else:
+            abort(404)
+        audit(f"tarefa crm {task.status}", "crm_task", task.id)
+        db.commit()
+        flash("Tarefa atualizada.", "ok")
+        return redirect(local_path(request.form.get("back"))
+                        or url_for("crm_funil"))
+
+    @app.route("/crm/lista-espera")
+    @login_required(*CRM_ROLES)
+    def crm_waitlist():
+        expired = crm_expire_offers()
+        db.commit()
+        entries = db.scalars(select(WaitlistEntry).order_by(
+            WaitlistEntry.status, WaitlistEntry.created_at.desc())).all()
+        offers = db.scalars(select(WaitlistOffer).order_by(
+            WaitlistOffer.id.desc()).limit(50)).all()
+        patients_all = db.scalars(select(Patient).where(
+            Patient.active).order_by(Patient.name)).all()
+        dentists = db.scalars(select(User).where(
+            User.active, User.role.in_(["dentista", "admin"])).order_by(
+            User.name)).all()
+        return render_template(
+            "crm_lista_espera.html", entries=entries, offers=offers,
+            patients=patients_all, dentists=dentists,
+            priorities=WAITLIST_PRIORITIES, periods=WAITLIST_PERIODS,
+            expired=expired,
+            offer_hours=_cfg_int("CRM_WAITLIST_OFFER_HOURS", 4, 1, 720))
+
+    @app.post("/crm/lista-espera/nova")
+    @login_required(*CRM_ROLES)
+    def crm_waitlist_new():
+        patient_id = request.form.get("patient_id", "")
+        patient = db.get(Patient, int(patient_id)) \
+            if patient_id.isdigit() else None
+        if not patient:
+            flash("Selecione o paciente.", "erro")
+            return redirect(url_for("crm_waitlist"))
+        dentist_id = request.form.get("dentist_id", "")
+        dentist = db.get(User, int(dentist_id)) \
+            if dentist_id.isdigit() else None
+        def _opt_dt(name, end_of_day=False):
+            raw = request.form.get(name, "")
+            try:
+                value = datetime.fromisoformat(raw)
+            except ValueError:
+                return None
+            if end_of_day and "T" not in raw:
+                value = value.replace(hour=23, minute=59)
+            return value
+        priority = request.form.get("priority", "normal")
+        period = request.form.get("preferred_period", "qualquer")
+        entry = WaitlistEntry(
+            patient_id=patient.id,
+            dentist_id=dentist.id if dentist else None,
+            procedure=request.form.get("procedure", "").strip(),
+            window_start=_opt_dt("window_start"),
+            window_end=_opt_dt("window_end", end_of_day=True),
+            preferred_period=period if period in WAITLIST_PERIODS
+            else "qualquer",
+            priority=priority if priority in WAITLIST_PRIORITIES
+            else "normal",
+            consent_confirmed=request.form.get("consent_confirmed") == "1",
+            notes=request.form.get("notes", "").strip(),
+            created_by=g.user.id)
+        db.add(entry)
+        db.flush()
+        audit("entrar lista de espera", "waitlist_entry", entry.id)
+        db.commit()
+        flash(f"{patient.name} entrou na lista de espera.", "ok")
+        return redirect(url_for("crm_waitlist"))
+
+    @app.post("/crm/lista-espera/<int:eid>/cancelar")
+    @login_required(*CRM_ROLES)
+    def crm_waitlist_cancel(eid):
+        entry = db.get(WaitlistEntry, eid) or abort(404)
+        entry.status = "cancelado"
+        for offer in entry.offers:
+            if offer.status == "pendente":
+                offer.status = "cancelada"
+        audit("sair lista de espera", "waitlist_entry", entry.id)
+        db.commit()
+        flash("Paciente retirado da lista de espera.", "ok")
+        return redirect(url_for("crm_waitlist"))
+
+    @app.post("/crm/lista-espera/<int:eid>/ofertar")
+    @login_required(*CRM_ROLES)
+    def crm_waitlist_offer(eid):
+        entry = db.get(WaitlistEntry, eid) or abort(404)
+        if entry.status not in ("aguardando", "ofertado"):
+            flash("Paciente não está aguardando encaixe.", "erro")
+            return redirect(url_for("crm_waitlist"))
+        try:
+            starts = datetime.fromisoformat(request.form["starts_at"])
+            duration = max(5, min(480, int(
+                request.form.get("duration_min", 30))))
+        except (KeyError, ValueError):
+            flash("Informe o horário do encaixe.", "erro")
+            return redirect(url_for("crm_waitlist"))
+        dentist_id = request.form.get("dentist_id", "")
+        dentist = db.get(User, int(dentist_id)) \
+            if dentist_id.isdigit() else None
+        offer = crm_create_offer(
+            entry, starts, duration,
+            dentist.id if dentist else entry.dentist_id,
+            procedure=request.form.get("procedure", "").strip()
+            or entry.procedure, created_by=g.user.id)
+        db.commit()
+        flash(f"Oferta de encaixe criada (envio: {offer.send_status}"
+              + (f" — {offer.send_detail}" if offer.send_detail else "")
+              + ").", "ok")
+        return redirect(url_for("crm_waitlist"))
+
+    @app.post("/crm/ofertas/<int:oid>/<acao>")
+    @login_required(*CRM_ROLES)
+    def crm_offer_action(oid, acao):
+        offer = db.get(WaitlistOffer, oid) or abort(404)
+        if acao == "aceitar":
+            ok, message, _appt = crm_accept_offer(
+                offer, via="recepção (manual)", user_id=g.user.id)
+            db.commit()
+            flash(message, "ok" if ok else "erro")
+        elif acao == "recusar":
+            ok = crm_refuse_offer(offer, via="recepção (manual)",
+                                  user_id=g.user.id)
+            db.commit()
+            flash("Oferta recusada; paciente segue na lista."
+                  if ok else "Oferta já encerrada.", "ok" if ok else "erro")
+        else:
+            abort(404)
+        return redirect(url_for("crm_waitlist"))
+
     # ---------------- WhatsApp (Cloud API oficial) ----------------
     WA_ROLES = ("admin", "recepcao", "dentista")
 
@@ -5573,7 +6916,11 @@ def create_app(db_url=None):
         if intent == "cancelar":
             a = wa_next_appointment(conv, appointment_id)
             if a:
+                was = a.status
                 a.status = "cancelado"
+                if was != "cancelado":
+                    # Horário abriu: oferece encaixe à lista de espera.
+                    crm_on_cancellation(a)
                 return (f"Consulta de {a.starts_at:%d/%m às %H:%M} cancelada, "
                         "sem problema. Quando quiser remarcar, é só me "
                         "chamar por aqui que a gente encontra um horário.")
@@ -5673,11 +7020,45 @@ def create_app(db_url=None):
                                      interest=summary,
                                      status="aguardando_avaliacao"))
 
+        if intent != "opt_out":
+            crm_mark_response(conv.patient_id)
         # Com humano no comando, automação só age em confirmação/cancelamento/
         # opt-out e ack de urgência; o resto fica para a equipe responder.
         if conv.opt_out and intent != "opt_out":
             db.commit()
             return msg
+        # Resposta a oferta de encaixe da lista de espera: transacional,
+        # vale mesmo com automação pausada (foi a clínica que ofereceu).
+        plain = _strip_accents((text or "").strip().lower())
+        bid = (button_id or "").strip().lower()
+        encaixe = None
+        if bid.startswith("encaixe_aceitar") or re.search(
+                r"\b(aceitar|aceito|quero)\b[^.]*\bencaixe\b", plain):
+            encaixe = "aceitar"
+        elif bid.startswith("encaixe_recusar") or re.search(
+                r"\b(recusar|recuso|nao quero)\b[^.]*\bencaixe\b", plain):
+            encaixe = "recusar"
+        if encaixe and conv.patient_id:
+            crm_expire_offers()
+            offer = db.scalar(select(WaitlistOffer).join(
+                WaitlistEntry).where(
+                WaitlistEntry.patient_id == conv.patient_id,
+                WaitlistOffer.status == "pendente").order_by(
+                WaitlistOffer.id.desc()))
+            if offer:
+                if encaixe == "aceitar":
+                    ok, message, _appt = crm_accept_offer(
+                        offer, via="whatsapp")
+                    reply = (message if ok else
+                             "Obrigado pela resposta! " + message)
+                else:
+                    crm_refuse_offer(offer, via="whatsapp")
+                    reply = ("Sem problema, você continua na lista de "
+                             "espera e chamamos quando abrir outro "
+                             "horário. Se preferir, responda *atendente*.")
+                wa_send_text(conv, reply, intent="encaixe")
+                db.commit()
+                return msg
         paused = conv.automation_paused and intent not in (
             "confirmar", "cancelar", "opt_out", "urgencia", "humano")
         if paused:
@@ -6026,6 +7407,7 @@ def create_app(db_url=None):
                            notes="Agendado a partir do WhatsApp")
         db.add(appt)
         db.flush()
+        crm_mark_appointment(conv.patient_id, appt)
         if conv.open_demand:
             conv.open_demand.appointment_id = appt.id
             conv.open_demand.status = "resolvida"
@@ -6151,5 +7533,12 @@ if __name__ == "__main__":
             sent, skipped = app.extensions[
                 "wa_send_pending_confirmations"]()
             print(f"confirmacoes whatsapp: enviadas={sent} ignoradas={skipped}")
+    elif len(sys.argv) > 1 and sys.argv[1] == "crm-expirar-ofertas":
+        # Rotina para cron: expira ofertas de encaixe vencidas.
+        # docker compose exec app python app.py crm-expirar-ofertas
+        with app.app_context():
+            expired = app.extensions["crm_expire_offers"]()
+            app.extensions["db"].commit()
+            print(f"ofertas de encaixe expiradas: {expired}")
     else:
         app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))

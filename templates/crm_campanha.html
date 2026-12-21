@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Campanha — {{ campaign.name }}</h1>
+<p><a href="{{ url_for('crm_home') }}">← CRM</a></p>
+<section class="cartao">
+  <p>Segmento: <strong>{{ segment_label }}</strong> ·
+  Criada em {{ campaign.created_at|localtime('%d/%m/%Y %H:%M') }}
+  {% if campaign.creator %}por {{ campaign.creator.name }}{% endif %} ·
+  Limite: {{ campaign.send_limit }}</p>
+  <p class="mutado">Mensagem modelo: “{{ campaign.message_template }}”</p>
+  <div class="grade-cards">
+    <div class="numero"><span>{{ metrics.sent }}</span>enviadas (incl. simuladas)</div>
+    <div class="numero"><span>{{ metrics.counts.bloqueado }}</span>bloqueadas</div>
+    <div class="numero"><span>{{ metrics.responded }}</span>responderam ({{ metrics.response_rate }}%)</div>
+    <div class="numero"><span>{{ metrics.booked }}</span>agendaram ({{ metrics.booking_rate }}%)</div>
+    <div class="numero"><span>{{ metrics.converted }}</span>converteram (orçamento aprovado)</div>
+  </div>
+  <p class="mutado">Resposta, agendamento e conversão são marcados automaticamente quando o paciente responde no WhatsApp, agenda ou aprova orçamento dentro da janela de retorno; a recepção também pode corrigir manualmente abaixo.</p>
+</section>
+<section class="cartao">
+  <h2>Destinatários</h2>
+  <table><tr><th>Paciente</th><th>Detalhe do segmento</th><th>Status</th><th>Motivo/detalhe</th><th>Enviado em</th><th>Atualizar</th></tr>
+  {% for r in campaign.recipients %}
+  <tr><td><a href="{{ url_for('patient_detail', pid=r.patient_id) }}">{{ r.patient.name }}</a></td>
+  <td class="mutado">{{ r.detail }}</td>
+  <td><span class="status">{{ r.status }}</span></td>
+  <td class="mutado">{{ r.blocked_reason }}</td>
+  <td>{{ r.sent_at|localtime('%d/%m %H:%M') if r.sent_at else '—' }}</td>
+  <td>{% if r.status not in ['bloqueado', 'converteu'] %}
+    <form class="inline" method="post" action="{{ url_for('crm_recipient_status', cid=campaign.id, rid=r.id) }}">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <select name="status"><option value="respondeu">respondeu</option><option value="agendou">agendou</option><option value="converteu">converteu</option></select>
+      <button type="submit">salvar</button>
+    </form>{% endif %}</td></tr>
+  {% else %}<tr><td colspan="6">Nenhum destinatário.</td></tr>{% endfor %}
+  </table>
+</section>
+{% endblock %}

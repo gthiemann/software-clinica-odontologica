@@ -650,3 +650,217 @@ limitações e pendências. Atualizar a cada bloco entregue.
    dos pacientes de convênio já cadastrados (o texto livre antigo
    continua, mas a validação usa carteirinha/validade e o vínculo
    com a operadora cadastrada).
+
+## Bloco 4 — CRM (2026-12-21)
+
+### Achado inicial
+
+- Base: Blocos 1–3 entregues, **61 testes passando**, `app.py`
+  monolítico. `site/` e `whatsapp_gateway/` não foram tocados.
+- Orçamento não tinha dentista, origem nem etapa: conversão por
+  dentista/origem exigiu colunas novas (`dentist_id`, `origin`,
+  `funnel_stage`, `stage_changed_at`, `lost_reason[_text]`) com
+  migração leve idempotente e preenchimento da etapa a partir do
+  status legado na subida. O `status` antigo continua existindo e
+  sincronizado (guia de convênio/Pix/assinatura leem ele).
+- Consentimento já existia no paciente (`consent_contact`) e opt-out
+  na conversa (`WaConversation.opt_out`); oportunidades do WhatsApp
+  (`WaOpportunity`) já existiam e foram reaproveitadas no funil.
+  Sender reaproveitado como estava (Cloud > QR > simulado).
+
+### Implementado
+
+1. **Funil de orçamentos** (`/crm/funil`, tela do orçamento)
+   - Etapas fixas: novo, contatado, negociação, aprovado, perdido,
+     concluído; mapeamento com o status legado sem quebrar nada
+     (rascunho=novo, apresentado=contatado/negociação,
+     aprovado=aprovado/concluído, recusado/expirado=perdido).
+   - Quadro por etapa com quantidade e valor total, tempo parado na
+     etapa, mover etapa (funil e orçamento), motivo de perda
+     obrigatório (preço, sem resposta, fez em outro lugar, adiou,
+     convênio não cobriu, medo/desconforto, outro + texto livre) e
+     histórico de etapas (`budget_stage_events`).
+   - Dentista responsável e origem (balcão/WhatsApp/indicação/
+     Instagram/convênio/recall/outro) na criação e na tela do
+     orçamento; oportunidades abertas do WhatsApp listadas no funil
+     como pré-orçamento, com follow-up vencido em destaque.
+   - Tarefas/follow-up (`crm_tasks`) com responsável e vencimento,
+     criar/concluir/cancelar, atrasadas em destaque no funil, no
+     orçamento e na contagem de alertas do menu.
+   - Conversão por período (padrão 90 dias), dentista e origem
+     (chegou a aprovado/concluído pelo histórico ou etapa atual,
+     p/ legado), com valor convertido.
+   - Alerta de orçamento parado em etapa aberta há mais de
+     `CRM_STALE_BUDGET_DAYS` (padrão 7): funil, `/crm` e menu.
+2. **Recall/resgate consentido** (`/crm`, `/crm/campanhas/<id>`)
+   - Segmentos calculados: última visita há mais de
+     `CRM_RECALL_MONTHS` meses sem consulta futura; orçamento
+     aprovado sem agendar; orçamento parado; falta nos últimos
+     `CRM_NO_SHOW_DAYS` dias sem remarcar (e sem ter voltado);
+     aniversário nos próximos `CRM_BIRTHDAY_DAYS` dias. A tela mostra
+     por segmento quantos podem receber e quantos estão bloqueados.
+   - Campanha WhatsApp com mensagem modelo editável (`{nome}`,
+     `{clinica}`; preço fechado com `R$` é recusado — guardrail),
+     limite de envio com teto `CRM_CAMPAIGN_MAX` e registro por
+     paciente (`recall_campaigns`/`recall_recipients`):
+     enviado/simulado/bloqueado com motivo/falhou e depois
+     respondeu/agendou/converteu, marcados automaticamente (resposta
+     no WhatsApp, novo agendamento, orçamento aprovado, dentro de
+     `CRM_RECALL_RESPONSE_DAYS`) ou corrigidos manualmente.
+     Métrica de retorno: % resposta e % agendamento por campanha.
+   - Nunca envia sem consentimento do paciente ou com opt-out da
+     conversa (bloqueado com registro, nada sai). Sem credencial,
+     registra como simulado. Na Cloud API fora da janela de 24h, só
+     com template aprovado `WHATSAPP_TEMPLATE_RECALL`; sem ele,
+     bloqueia com o motivo. QR continua só teste/uso interno.
+3. **Lista de espera da agenda** (`/crm/lista-espera`)
+   - Entrada com paciente, dentista opcional, procedimento, janela
+     de datas, período preferido, prioridade e confirmação de que o
+     paciente pediu contato para encaixe.
+   - Cancelamento de consulta futura — na agenda **ou pelo
+     WhatsApp** — sugere candidatos compatíveis (dentista, janela,
+     período, procedimento; prioridade e tempo de espera ordenam) e
+     oferece o horário por WhatsApp aos primeiros
+     `CRM_WAITLIST_OFFER_LIMIT` (padrão 3), com expiração em
+     `CRM_WAITLIST_OFFER_HOURS` (padrão 4h). Sem consentimento de
+     encaixe/opt-out/fora da janela Cloud: oferta registrada como
+     bloqueada, recepção confirma manualmente. Fluxo de cancelamento
+     existente não muda para quem cancelou.
+   - Resposta do paciente (**ACEITAR ENCAIXE**/**RECUSAR ENCAIXE**)
+     ou confirmação manual da recepção: aceite cria agendamento
+     confirmado, tira da lista e encerra as outras ofertas do
+     horário (conflito de agenda é conferido; quem perde volta para
+     a lista). Expiração preguiçosa ao abrir o CRM/responder, ou
+     cron `python app.py crm-expirar-ofertas`. Oferta manual também
+     existe (recepção oferece um horário específico).
+4. **Auditoria/exportação/perfis**
+   - Auditado: mover etapa, dados do orçamento, tarefa
+     criar/concluir/cancelar, enviar campanha, corrigir destinatário,
+     entrar/sair da lista, ofertar/aceitar/recusar/expirar encaixe e
+     encaixe oferecido por cancelamento.
+   - Exportação ganhou 6 CSVs (`crm_orcamento_etapas`, `crm_tarefas`,
+     `crm_campanhas_recall`, `crm_campanha_destinatarios`,
+     `crm_lista_espera`, `crm_ofertas_encaixe`) e colunas de funil em
+     `orcamentos.csv`.
+   - Perfis: recepção/admin operam o CRM inteiro; **dentista vê só o
+     funil dos orçamentos vinculados a ele** (valores ele já via em
+     Orçamentos; não move etapa, não vê campanha/lista de espera/
+     tarefas dos outros; orçamento sem dentista não aparece para
+     ele); financeiro não acessa CRM. Decisão documentada no README.
+   - Variáveis novas em `.env.example`, `docker-compose.yml` e tabela
+     do README; Dockerfile inalterado (nenhum módulo novo; templates
+     novos entram por `templates/`).
+
+### Self-tests (números)
+
+- Novos: `tests/test_roadmap4_crm.py` com **18 testes** cobrindo
+  mover etapa/motivo de perda obrigatório/sincronia com status
+  legado/histórico, orçamento legado ganhando etapa na subida,
+  tarefa atrasada/concluir/alerta no menu, conversão por
+  período/dentista/origem, alerta de parado, os 5 segmentos com
+  negativos (visita recente, já agendou, faltou e voltou), campanha
+  simulada bloqueando sem consentimento e opt-out sem enviar nada,
+  limite/teto e guardrail de preço, Cloud fora da janela sem/com
+  template (transporte falso, nada de rede), respondeu→agendou→
+  converteu de ponta a ponta (gateway QR falso), oferta por
+  cancelamento na agenda e via WhatsApp, aceite pelo WhatsApp
+  criando agendamento e saindo da lista, compatibilidade/
+  prioridade da lista, expiração + aceite expirado não agenda +
+  recusa/aceite manual, sem consentimento de encaixe bloqueia o
+  envio, oportunidade do WhatsApp no funil, perfis 403
+  (dentista/financeiro) e escopo do dentista, auditoria e os 6 CSVs
+  novos da exportação.
+- Suíte completa: **61 → 79 testes, todos passando**.
+- Smoke HTTP via test client: **29/29 rotas** (críticas existentes:
+  saúde, login, dashboard, pacientes, prontuário, agenda, orçamentos
+  e detalhe, financeiro, estoque, WhatsApp, usuários, minha conta,
+  auditoria, exportar, Pix, conciliação, NFS-e, assinaturas,
+  convênios e sub-telas; novas: `/crm`, `/crm/funil`,
+  `/crm/lista-espera`, `/crm/campanhas/<id>`).
+- Servidor real (`python app.py`, SQLite temporário): `/saude` 200,
+  `/login` 200, `/crm` sem login → 302 para login; comando
+  `crm-expirar-ofertas` rodou (0 expiradas no banco de smoke).
+
+### Bugs achados/corrigidos
+
+- Nenhum bug pré-existente nos fluxos tocados: a suíte dos Blocos
+  1–3 seguiu verde sem ajustes nos testes antigos (cancelamento,
+  confirmação e triagem do WhatsApp intactos).
+- Durante o bloco, um assert de teste esperava "bloqueadas" em
+  minúsculas e a tela usa "Bloqueadas" — corrigido o teste, não a
+  tela. Nenhum outro defeito apareceu nos self-tests.
+
+### Decisões
+
+- Etapas fixas em código (prazos/limites por env): etapa
+  renomeável/criável quebraria conversão e histórico a cada ajuste;
+  se a clínica quiser outra etapa, é mudança pequena e consciente.
+- `status` legado e etapa sincronizados nos dois sentidos em vez de
+  migrar todo mundo para a etapa: convênio/Pix/assinatura e telas
+  antigas continuam valendo, inclusive `expirado` preservado.
+- Segmento inclui quem está bloqueado (sem consentimento/opt-out) e
+  a tela/campanha mostram o bloqueio com registro: esconder
+  esconderia o tamanho do problema da base de consentimento.
+- Campanha fora da janela de 24h da Cloud API sem template aprovado
+  **não** tenta texto livre: bloqueia com motivo, igual ao espírito
+  da confirmação de presença. Encaixe idem (sem template de encaixe
+  neste bloco; recepção confirma manualmente).
+- Oferta de encaixe vai para até 3 pacientes por padrão, por ordem
+  de resposta (configurável até 1): horário de encaixe é perecível;
+  quem perde volta para a lista automaticamente e tudo fica
+  registrado. Consentimento do encaixe é específico (paciente pediu
+  para ser chamado), separado do consentimento geral de contato, e
+  opt-out barra sempre.
+- Conversão do recall por janela de dias sobre o último envio
+  (respondeu/agendou/converteu automáticos + correção manual): é
+  métrica operacional honesta, não atribuição causal.
+- Dentista só vê o próprio funil e não opera; financeiro fora do
+  CRM. Recepção é quem opera funil/campanha/lista, como já opera
+  agenda e WhatsApp.
+
+### Limitações
+
+- Sem campanha agendada/recorrente nem régua automática de
+  follow-up: segmento é fotografia do envio, tarefa é manual e
+  alerta é visual (menu/telas), sem e-mail/WhatsApp de aviso.
+- Oportunidade do WhatsApp vira orçamento manualmente (origem
+  WhatsApp na criação); não há conversão automática oportunidade →
+  orçamento nem vínculo gravado além do `budget_id` já existente.
+- Aniversário é só segmento de recall (mesma regra de
+  consentimento); não há mensagem automática no dia.
+- Lista de espera não considera duração maior que o horário aberto
+  além da duração da consulta cancelada/oferta manual, nem sala/
+  equipamento; conflito é só por dentista, como na agenda atual.
+- Expiração de oferta é preguiçosa (abrir CRM/responder) ou por
+  cron; sem cron, oferta vencida só expira no próximo acesso —
+  mas aceite vencido nunca cria agendamento.
+- Nada foi exercitado contra Cloud API/gateway reais neste bloco:
+  simulado, transporte falso e gateway falso nos testes.
+
+### Pendências de Guilherme
+
+1. **Textos de campanha aprovados**: aprovar/ajustar o texto padrão
+   de recall (e variantes por segmento, se quiser) e, quando a Cloud
+   API estiver ativa, aprovar o template de recall na Meta e
+   preencher `WHATSAPP_TEMPLATE_RECALL` no `.env` do servidor.
+   Sem template, campanha fora da janela de 24h fica bloqueada.
+2. **Prazos de recall/funil**: confirmar os padrões ou ajustar no
+   `.env` — última visita (`CRM_RECALL_MONTHS=6`), orçamento parado
+   (`CRM_STALE_BUDGET_DAYS=7`), falta recente (`CRM_NO_SHOW_DAYS=30`),
+   aniversário (`CRM_BIRTHDAY_DAYS=7`), teto por campanha
+   (`CRM_CAMPAIGN_MAX=50`), validade/limite da oferta de encaixe
+   (`CRM_WAITLIST_OFFER_HOURS=4`, `CRM_WAITLIST_OFFER_LIMIT=3`).
+3. **Base atual de consentimento**: conferir quantos pacientes têm
+   consentimento de contato registrado (a tela `/crm` mostra os
+   bloqueados por segmento) e registrar o consentimento de quem
+   autorizar, no cadastro do paciente — sem isso o recall não sai
+   para eles, de propósito. Idem confirmar, ao montar a lista de
+   espera, o pedido de contato para encaixe de cada paciente.
+4. **Dentista/origem nos orçamentos**: passar a preencher na criação
+   (e corrigir os abertos na tela do orçamento) para conversão por
+   dentista/origem e o funil do dentista fazerem sentido; orçamento
+   sem dentista não aparece no funil de nenhum dentista.
+5. Opcional: agendar o cron de expiração de ofertas no servidor
+   (`docker compose exec app python app.py crm-expirar-ofertas`,
+   ex. de hora em hora) — sem ele, a expiração acontece ao abrir o
+   CRM ou quando o paciente responde.

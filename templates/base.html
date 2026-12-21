@@ -15,6 +15,7 @@
     <a href="{{ url_for('agenda') }}">Agenda</a>
     <a href="{{ url_for('patients') }}">Pacientes</a>
     <a href="{{ url_for('budgets') }}">Orçamentos</a>
+    {% if user.role in ['admin','recepcao'] %}<a href="{{ url_for('crm_home') }}">CRM{% if crm_alerts %} ({{ crm_alerts }}){% endif %}</a>{% elif user.role == 'dentista' %}<a href="{{ url_for('crm_funil') }}">CRM</a>{% endif %}
     {% if user.role in ['admin','recepcao','dentista'] %}<a href="{{ url_for('whatsapp_inbox') }}">WhatsApp{% if wa_open %} ({{ wa_open }}){% endif %}</a>{% endif %}
     {% if user.role in ['admin','financeiro'] %}<a href="{{ url_for('finance') }}">Financeiro</a>{% endif %}
     {% if user.role in ['admin','financeiro','recepcao'] %}<a href="{{ url_for('pix_list') }}">Pix</a>{% endif %}

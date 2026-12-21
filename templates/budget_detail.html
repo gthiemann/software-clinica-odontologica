@@ -28,4 +28,63 @@
   <a class="botao nao-imprimir" href="{{ url_for('signatures', orcamento=b.id) }}">Assinatura do orçamento</a>
   {% if user.role in ['admin','financeiro'] %}<a class="botao nao-imprimir" href="{{ url_for('nfse_list') }}">NFS-e</a>{% endif %}
 </section>
+
+<section class="cartao nao-imprimir">
+  <h2>CRM — funil</h2>
+  <p>Etapa: <strong>{{ stage_labels[stage] }}</strong> há {{ days_in_stage }} dia(s){% if is_stale %} ⚠️ parado{% endif %}
+  · Dentista: {{ b.dentist.name if b.dentist else 'sem dentista' }} · Origem: {{ origin_labels.get(b.origin, b.origin) }}
+  {% if b.lost_reason %}· Motivo da perda: {{ lost_reason_labels.get(b.lost_reason, b.lost_reason) }}{% if b.lost_reason_text %} ({{ b.lost_reason_text }}){% endif %}{% endif %}</p>
+  {% if can_operate_crm %}
+  <form method="post" action="{{ url_for('crm_budget_stage', bid=b.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="back" value="{{ url_for('budget_detail', bid=b.id) }}">
+    <div class="linha">
+      <label>Mover etapa
+        <select name="stage">{% for s in stages %}<option value="{{ s }}" {% if s == stage %}selected{% endif %}>{{ stage_labels[s] }}</option>{% endfor %}</select></label>
+      <label>Motivo da perda (obrigatório em Perdido)
+        <select name="lost_reason"><option value="">— selecione —</option>
+        {% for r in lost_reasons %}<option value="{{ r }}">{{ lost_reason_labels[r] }}</option>{% endfor %}</select></label>
+      <label>Detalhe da perda <input name="lost_reason_text"></label>
+    </div>
+    <button type="submit">Atualizar etapa</button>
+  </form>
+  <form method="post" action="{{ url_for('crm_budget_data', bid=b.id) }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Dentista responsável
+        <select name="dentist_id"><option value="">— sem dentista —</option>
+        {% for d in dentists %}<option value="{{ d.id }}" {% if b.dentist_id == d.id %}selected{% endif %}>{{ d.name }}</option>{% endfor %}</select></label>
+      <label>Origem
+        <select name="origin">{% for o in origins %}<option value="{{ o }}" {% if b.origin == o %}selected{% endif %}>{{ origin_labels[o] }}</option>{% endfor %}</select></label>
+    </div>
+    <button type="submit">Salvar dentista/origem</button>
+  </form>
+  <h3>Nova tarefa/follow-up</h3>
+  <form method="post" action="{{ url_for('crm_task_new') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="budget_id" value="{{ b.id }}">
+    <input type="hidden" name="back" value="{{ url_for('budget_detail', bid=b.id) }}">
+    <div class="linha">
+      <label>Tarefa <input name="title" required placeholder="Ligar em 3 dias"></label>
+      <label>Responsável <select name="assigned_to"><option value="">— ninguém —</option>
+        {% for u in staff %}<option value="{{ u.id }}">{{ u.name }}</option>{% endfor %}</select></label>
+      <label>Vencimento <input name="due_date" type="date"></label>
+    </div>
+    <button type="submit">Criar tarefa</button>
+  </form>
+  {% endif %}
+  {% if tasks %}<h3>Tarefas</h3>
+  <table><tr><th>Tarefa</th><th>Responsável</th><th>Vencimento</th><th>Status</th><th></th></tr>
+  {% for t in tasks %}<tr{% if t.overdue %} class="atrasada"{% endif %}><td>{{ t.title }}</td>
+    <td>{{ t.assignee.name if t.assignee else '—' }}</td>
+    <td>{{ t.due_date.strftime('%d/%m/%Y') if t.due_date else '—' }}{% if t.overdue %} ⚠️{% endif %}</td>
+    <td>{{ t.status }}</td>
+    <td>{% if can_operate_crm and t.status == 'aberta' %}
+      <form class="inline" method="post" action="{{ url_for('crm_task_action', tid=t.id, acao='concluir') }}">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="back" value="{{ url_for('budget_detail', bid=b.id) }}">
+        <button type="submit">concluir</button></form>{% endif %}</td></tr>{% endfor %}</table>{% endif %}
+  {% if history %}<h3>Histórico de etapas</h3>
+  <p class="mutado">{% for e in history %}{{ stage_labels.get(e.from_stage, e.from_stage or 'início') }} → {{ stage_labels.get(e.to_stage, e.to_stage) }} em {{ e.created_at|localtime('%d/%m/%Y %H:%M') }}{% if e.user %} ({{ e.user.name }}){% endif %}{% if not loop.last %}; {% endif %}{% endfor %}</p>{% endif %}
+</section>
 {% endblock %}
