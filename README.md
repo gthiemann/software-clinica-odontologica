@@ -29,13 +29,22 @@ obrigatória, mínimo de 10 caracteres, outras sessões encerradas via
 tentativas de login (8 falhas em 10 min) gravado na tabela
 `login_attempts`, valendo entre workers e após restart.
 
+Bloco 1 do roadmap — segurança/base: backup externo automatizado e
+testado (`deploy/backup-db.sh` + `deploy/testar-restauracao.sh`, com
+retenção, cópia externa e criptografia opcionais por variável de
+ambiente), 2FA TOTP por usuário (app autenticador, códigos de
+recuperação de uso único, reset pelo admin), auditoria ampliada com
+tela `/auditoria` só para admin (filtros e paginação) e exportação
+completa em `/exportar` (zip de CSVs + metadados, só admin,
+registrada em auditoria). Passo a passo na seção "Segurança (Bloco 1)".
+
 **Stack:** Python 3.12 + Flask + SQLAlchemy, PostgreSQL em produção
 (Docker Compose), SQLite para teste local, QR gerado com `segno`
 (SVG, sem CDN), interface server-side em pt-BR responsiva.
 Senhas com hash forte (scrypt via Werkzeug), sessão com cookie
 HttpOnly/SameSite, proteção CSRF em todos os POSTs, bloqueio após
-tentativas repetidas de login, auditoria básica (inclusive
-visualização de prontuário).
+tentativas repetidas de login, 2FA TOTP opcional por usuário,
+auditoria ampliada (inclusive visualização de prontuário).
 
 ## Rodar local (desenvolvimento/teste)
 
@@ -153,6 +162,14 @@ docker compose logs -f app
 | `WHATSAPP_TEMPLATE_CONFIRMATION` | nome do template aprovado de confirmação |
 | `WHATSAPP_TEMPLATE_LANG` | idioma do template (padrão `pt_BR`) |
 | `WHATSAPP_LLM_ENABLED/API_KEY` | LLM opcional nas respostas (desligado) |
+| `BACKUP_DIR` | pasta local dos backups (padrão `dados/backups`) |
+| `BACKUP_RETENTION_DAYS` | retenção dos backups em dias (padrão 30) |
+| `BACKUP_EXTERNAL_DEST` | destino externo: pasta montada ou `usuario@host:/caminho` |
+| `BACKUP_EXTERNAL_METHOD` | `auto` (padrão), `rsync`, `scp` ou `cp` |
+| `BACKUP_GPG_RECIPIENT` | criptografa o backup com a chave pública GPG indicada |
+| `BACKUP_ENCRYPTION_PASSPHRASE_FILE` | arquivo `chmod 600` com a frase-senha (openssl) |
+| `BACKUP_ENCRYPTION_PASSPHRASE` | frase-senha direto na variável (prefira o arquivo/GPG) |
+| `BACKUP_CRON_SCHEDULE` | agenda do cron do backup (padrão `12 3 * * *`) |
 
 ## WhatsApp por QR Code (teste, sem a Meta)
 
@@ -251,30 +268,102 @@ chat nem para o repositório — só para o `.env` do servidor**):
 5. Mande "estou com dor" → demanda urgente e automação pausada.
    Mande "parar" → opt-out registrado.
 
-## Backup
+## Segurança (Bloco 1)
 
-Backup diário do PostgreSQL (rode no servidor; ajuste o destino e
-copie para fora do servidor — nuvem/mídia externa criptografada):
+### Backup externo automatizado e testado
 
-```bash
-mkdir -p /opt/clinica/backups
-docker compose -f /opt/clinica/docker-compose.yml exec -T db \
-  pg_dump -U clinica clinica | gzip > /opt/clinica/backups/clinica-$(date +%F).sql.gz
-find /opt/clinica/backups -name '*.sql.gz' -mtime +30 -delete
-```
-
-Agende no cron (`crontab -e`), por exemplo todo dia às 2h:
-
-```cron
-0 2 * * * cd /opt/clinica && docker compose exec -T db pg_dump -U clinica clinica | gzip > backups/clinica-$(date +\%F).sql.gz && find backups -name '*.sql.gz' -mtime +30 -delete
-```
-
-Restauração (teste periodicamente num ambiente separado):
+O backup roda no servidor, fora do contêiner do app, a partir da
+pasta do projeto:
 
 ```bash
-gunzip -c backups/clinica-AAAA-MM-DD.sql.gz | \
+# 1) configure no .env (ver .env.example): destino externo e, se
+#    quiser, criptografia. Exemplos:
+#    BACKUP_EXTERNAL_DEST=/mnt/backup-loddi
+#    BACKUP_EXTERNAL_DEST=usuario@outro-servidor:/backups/loddi
+#    BACKUP_RETENTION_DAYS=30
+#    BACKUP_ENCRYPTION_PASSPHRASE_FILE=/home/guilherme/.backup-loddi.pass
+#    (crie esse arquivo com uma frase-senha longa e chmod 600,
+#     e guarde uma cópia FORA do servidor)
+# 2) rode uma vez na mão e confira a saída:
+bash deploy/backup-db.sh
+# 3) agende no cron (03:12 todo dia; BACKUP_CRON_SCHEDULE muda):
+bash deploy/backup-db.sh --instalar
+crontab -l
+# 4) teste a restauração (banco temporário, produção intacta):
+bash deploy/testar-restauracao.sh
+```
+
+O que o script faz: `pg_dump` do PostgreSQL comprimido em
+`dados/backups/clinica-AAAA-MM-DD.sql.gz` (permissão 600, checksum
+`.sha256` ao lado), criptografia opcional (GPG com chave pública ou
+openssl AES-256 com frase-senha — com criptografia, só o arquivo
+cifrado fica em disco), cópia para o destino externo (pasta
+local/montada via `cp`, remoto via `rsync`/`scp` usando a chave SSH
+já configurada — nenhuma credencial no código) e retenção
+configurável. Sem `BACKUP_EXTERNAL_DEST`, ele avisa que o backup é
+só local. A retenção no destino remoto não é apagada pelo script.
+
+`deploy/testar-restauracao.sh [arquivo] [--manter]` confere o
+checksum, descriptografa se preciso, restaura num banco temporário
+`clinica_restore_test_*` dentro do contêiner do banco, imprime as
+contagens das tabelas principais e apaga o banco temporário. Rode
+ao configurar, depois de qualquer mudança no backup e
+periodicamente (ex.: mensal): backup que nunca foi restaurado é só
+uma esperança.
+
+Restauração de verdade (emergência, substitui o banco atual — pare o
+app antes e confirme o arquivo):
+
+```bash
+docker compose stop app
+gunzip -c dados/backups/clinica-AAAA-MM-DD.sql.gz | \
   docker compose exec -T db psql -U clinica -d clinica
+docker compose up -d
 ```
+
+(Backup cifrado: descriptografe antes — `openssl enc -d
+-aes-256-cbc -pbkdf2 -pass file:...` para `.enc`, `gpg -d` para
+`.gpg` — ou adapte o comando a partir do `testar-restauracao.sh`.)
+
+### 2FA (verificação em duas etapas) por usuário
+
+Cada usuário ativa o próprio 2FA em **Minha conta → Ativar 2FA**:
+confirma a senha, lê o QR Code com um app autenticador
+(Google/Microsoft Authenticator, Authy), digita o código de 6
+dígitos e guarda os 8 códigos de recuperação mostrados uma única
+vez (papel em gaveta trancada ou gerenciador de senhas). A partir
+daí o login pede senha + código; sem o celular, um código de
+recuperação vale para um login. O mesmo código TOTP não entra duas
+vezes. Em Minha conta também dá para gerar novos códigos de
+recuperação e desativar o 2FA (senha + código). Se alguém perder o
+celular e os códigos, um admin usa **Usuários → Resetar 2FA**
+(registrado em auditoria; as sessões da pessoa são encerradas e ela
+reativa no próximo acesso). Recomendado ativar para todos, começando
+pelos admins.
+
+### Auditoria
+
+**Auditoria** (menu, só admin) mostra quem fez o quê e quando
+(horário de São Paulo), com filtros por usuário, ação, entidade e
+período e paginação. São registrados, entre outros: login (com/sem
+2FA, falhas de 2FA, logout), criação/edição/visualização de
+paciente, visualização de prontuário, anamnese/evoluções, agenda,
+orçamentos, recebimentos e visualização do financeiro, estoque
+(produto, entrada, baixa, etiqueta), usuários e 2FA
+(ativar/desativar/resetar/recuperação), WhatsApp (resposta,
+triagem, automação, oportunidade, confirmações) e exportações.
+
+### Exportação completa
+
+**Exportar dados** (menu, só admin) baixa
+`loddi-exportacao-AAAAMMDD-HHMM.zip` com CSVs (`;`, UTF-8) de
+pacientes, anamnese, agenda, evoluções, orçamentos e itens,
+pagamentos, produtos/lotes/movimentos de estoque, resumo das
+conversas de WhatsApp (sem o corpo das mensagens) e usuários (sem
+senhas nem segredos de 2FA), mais `metadados.json` com contagens.
+Valores monetários vão em centavos. A exportação fica registrada em
+auditoria. Serve para portabilidade/LGPD e cópia legível — **não**
+substitui o backup do banco.
 
 ## Perfis
 

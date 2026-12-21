@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Ativar verificação em duas etapas</h1>
+<section class="cartao">
+  <p><strong>1.</strong> No app autenticador do celular, adicione uma
+  conta lendo este QR Code:</p>
+  <div>{{ qr_svg|safe }}</div>
+  <p class="mutado">Sem câmera? Digite o segredo manualmente no app
+  (ele é mostrado só durante esta ativação):<br>
+  <code style="font-size:1.05rem">{{ secret }}</code></p>
+  <p><strong>2.</strong> Digite o código de 6 dígitos que o app mostrar:</p>
+  <form method="post" action="{{ url_for('totp_setup') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Código <input name="code" required autofocus
+      autocomplete="one-time-code" inputmode="numeric" placeholder="123456"></label>
+    <button class="primario" type="submit">Confirmar e ativar</button>
+  </form>
+  <form method="post" action="{{ url_for('totp_setup_cancel') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit">Cancelar ativação</button>
+  </form>
+</section>
+{% endblock %}

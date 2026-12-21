@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Auditoria</h1>
+<p class="mutado">Quem fez o quê e quando (horário de São Paulo).
+{{ total }} registro(s) no filtro atual.</p>
+<section class="cartao">
+  <form method="get" action="{{ url_for('audit_page') }}">
+    <div class="linha">
+      <label>Usuário
+        <select name="usuario">
+          <option value="">Todos</option>
+          {% for u in all_users %}
+          <option value="{{ u.id }}" {% if filtros.usuario == u.id|string %}selected{% endif %}>{{ u.name }} ({{ u.username }})</option>
+          {% endfor %}
+        </select></label>
+      <label>Ação (contém) <input name="acao" value="{{ filtros.acao }}" placeholder="ex.: exportar, prontuário, 2FA"></label>
+      <label>Entidade
+        <select name="entidade">
+          <option value="">Todas</option>
+          {% for e in entities %}
+          <option value="{{ e }}" {% if filtros.entidade == e %}selected{% endif %}>{{ e }}</option>
+          {% endfor %}
+        </select></label>
+      <label>De <input type="date" name="de" value="{{ filtros.de }}"></label>
+      <label>Até <input type="date" name="ate" value="{{ filtros.ate }}"></label>
+    </div>
+    <button class="primario" type="submit">Filtrar</button>
+    <a class="botao" href="{{ url_for('audit_page') }}">Limpar</a>
+  </form>
+</section>
+<section class="cartao">
+<table>
+<tr><th>Quando</th><th>Usuário</th><th>Ação</th><th>Entidade</th><th>Detalhes</th></tr>
+{% for r in rows %}
+<tr>
+  <td>{{ r.created_at|localtime }}</td>
+  <td>{% if r.user %}{{ r.user.name }}<br><span class="mutado">{{ r.user.username }}</span>{% else %}<span class="mutado">sistema</span>{% endif %}</td>
+  <td>{{ r.action }}</td>
+  <td>{{ r.entity }}{% if r.entity_id %} #{{ r.entity_id }}{% endif %}</td>
+  <td>{{ r.details }}</td>
+</tr>
+{% else %}
+<tr><td colspan="5" class="mutado">Nenhum registro com esse filtro.</td></tr>
+{% endfor %}
+</table>
+<p>
+  {% if page > 1 %}<a class="botao" href="{{ url_for('audit_page', pagina=page-1, **filtros) }}">← Anterior</a>{% endif %}
+  Página {{ page }} de {{ pages }}
+  {% if page < pages %}<a class="botao" href="{{ url_for('audit_page', pagina=page+1, **filtros) }}">Próxima →</a>{% endif %}
+</p>
+</section>
+{% endblock %}

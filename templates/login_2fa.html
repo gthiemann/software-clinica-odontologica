@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="cartao login">
+  <h1>🔐 Verificação em duas etapas</h1>
+  <p class="mutado">Digite o código de 6 dígitos do seu app autenticador
+  (Google Authenticator, Microsoft Authenticator, Authy etc.).
+  Sem o celular, use um dos códigos de recuperação guardados.</p>
+  <form method="post" action="{{ url_for('login_2fa') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Código
+      <input name="code" required autofocus autocomplete="one-time-code"
+             inputmode="text" placeholder="123456 ou XXXXX-XXXXX"></label>
+    <button class="primario" type="submit">Confirmar e entrar</button>
+  </form>
+  <form method="post" action="{{ url_for('login_2fa_cancel') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit">Cancelar e voltar ao login</button>
+  </form>
+</div>
+{% endblock %}

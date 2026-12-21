@@ -18,12 +18,14 @@
     {% if user.role in ['admin','recepcao','dentista'] %}<a href="{{ url_for('whatsapp_inbox') }}">WhatsApp{% if wa_open %} ({{ wa_open }}){% endif %}</a>{% endif %}
     {% if user.role in ['admin','financeiro'] %}<a href="{{ url_for('finance') }}">Financeiro</a>{% endif %}
     <a href="{{ url_for('stock') }}">Estoque</a>
-    {% if user.role == 'admin' %}<a href="{{ url_for('users') }}">Usuários</a>{% endif %}
+    {% if user.role == 'admin' %}<a href="{{ url_for('users') }}">Usuários</a>
+    <a href="{{ url_for('audit_page') }}">Auditoria</a>
+    <a href="{{ url_for('export_data') }}">Exportar dados</a>{% endif %}
   </nav>
   <form method="post" action="{{ url_for('logout') }}" class="sair">
     <input type="hidden" name="csrf" value="{{ csrf }}">
     <span>{{ user.name }} ({{ roles[user.role] }})</span>
-    <a href="{{ url_for('change_password') }}">Minha senha</a>
+    <a href="{{ url_for('my_account') }}">Minha conta</a>
     <button type="submit">Sair</button>
   </form>
 </header>

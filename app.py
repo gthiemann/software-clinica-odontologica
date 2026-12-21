@@ -4,24 +4,32 @@ Stack: Python/Flask + SQLAlchemy. PostgreSQL em produção (Docker Compose),
 SQLite para desenvolvimento/teste local. Interface server-side em pt-BR,
 sem dependência de CDN.
 """
+import base64
+import csv
 import hashlib
 import hmac
+import io
 import json
 import os
 import re
 import secrets
+import struct
+import time
+import zipfile
+from urllib.parse import quote
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from zoneinfo import ZoneInfo
 
 import segno
 from flask import (Flask, abort, flash, g, redirect, render_template, request,
-                   session, url_for)
+                   send_file, session, url_for)
 from whatsapp import (CATEGORY_LABELS, DEMAND_STATUS, INTENTS,
                       OPPORTUNITY_STATUS, classify_intent, llm_reply,
                       normalize_phone_br, phones_match, sender_from_env)
-from sqlalchemy import (Boolean, Date, DateTime, ForeignKey, Integer, String,
-                        Text, create_engine, func, inspect, select, text)
+from sqlalchemy import (BigInteger, Boolean, Date, DateTime, ForeignKey,
+                        Integer, String, Text, create_engine, func, inspect,
+                        select, text)
 from sqlalchemy.orm import (DeclarativeBase, Mapped, mapped_column,
                             relationship, scoped_session, sessionmaker)
 from werkzeug.security import check_password_hash, generate_password_hash
@@ -51,6 +59,15 @@ class User(Base):
     # Incrementado a cada troca de senha: sessões antigas (outros
     # navegadores/dispositivos) deixam de valer na próxima requisição.
     session_version: Mapped[int] = mapped_column(Integer, default=0)
+    # 2FA TOTP (Bloco 1): segredo base32 só é gravado após a confirmação
+    # com um código válido; códigos de recuperação ficam só como hash.
+    totp_secret: Mapped[str] = mapped_column(String(64), default="")
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    totp_enabled_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    # JSON com os hashes (SHA-256) dos códigos de recuperação restantes.
+    totp_recovery_hashes: Mapped[str] = mapped_column(Text, default="")
+    # Último contador TOTP aceito: impede reuso do mesmo código (replay).
+    totp_last_counter: Mapped[int] = mapped_column(BigInteger, default=-1)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
 
 
@@ -210,7 +227,9 @@ class AuditLog(Base):
     action: Mapped[str] = mapped_column(String(80))
     entity: Mapped[str] = mapped_column(String(80), default="")
     entity_id: Mapped[int] = mapped_column(Integer, nullable=True)
+    details: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+    user = relationship("User")
 
 
 def _now():
@@ -356,6 +375,82 @@ def fmt_localtime(value, fmt="%d/%m/%Y %H:%M"):
     return value.astimezone(LOCAL_TZ).strftime(fmt)
 
 
+# ---------------- 2FA TOTP (RFC 6238, só stdlib) ----------------
+def generate_totp_secret():
+    """Segredo de 160 bits em base32 (formato dos apps autenticadores)."""
+    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+
+
+def _totp_code_for_counter(secret, counter):
+    padded = secret.upper() + "=" * (-len(secret) % 8)
+    key = base64.b32decode(padded)
+    digest = hmac.new(key, struct.pack(">Q", counter),
+                      hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{value % 1_000_000:06d}"
+
+
+def totp_code(secret, timestamp=None):
+    """Código de 6 dígitos do período atual (30 s)."""
+    counter = int((time.time() if timestamp is None else timestamp) // 30)
+    return _totp_code_for_counter(secret, counter)
+
+
+def verify_totp(secret, code, timestamp=None, last_counter=-1):
+    """Confere o código aceitando ±1 período (relógio do celular).
+
+    Retorna o contador aceito ou None. Contador <= last_counter é
+    recusado, então o mesmo código não entra duas vezes.
+    """
+    code = re.sub(r"\D", "", code or "")
+    if not secret or len(code) != 6:
+        return None
+    counter = int((time.time() if timestamp is None else timestamp) // 30)
+    for candidate in (counter - 1, counter, counter + 1):
+        if candidate <= (last_counter if last_counter is not None else -1):
+            continue
+        if secrets.compare_digest(_totp_code_for_counter(secret, candidate),
+                                  code):
+            return candidate
+    return None
+
+
+def totp_uri(secret, username, issuer):
+    label = quote(f"{issuer}:{username}", safe="")
+    return (f"otpauth://totp/{label}?secret={secret}"
+            f"&issuer={quote(issuer, safe='')}&algorithm=SHA1"
+            "&digits=6&period=30")
+
+
+_RECOVERY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def generate_recovery_codes(count=8):
+    """Códigos de uso único no formato XXXXX-XXXXX (~50 bits cada)."""
+    codes = []
+    for _ in range(count):
+        raw = "".join(secrets.choice(_RECOVERY_ALPHABET) for _ in range(10))
+        codes.append(f"{raw[:5]}-{raw[5:]}")
+    return codes
+
+
+def _normalize_recovery(code):
+    return re.sub(r"[^A-Z0-9]", "", (code or "").upper())
+
+
+def hash_recovery_code(code):
+    return hashlib.sha256(_normalize_recovery(code).encode()).hexdigest()
+
+
+def recovery_hashes(user):
+    try:
+        values = json.loads(user.totp_recovery_hashes or "[]")
+    except (ValueError, TypeError):
+        return []
+    return values if isinstance(values, list) else []
+
+
 def _ensure_columns(engine):
     """Migração leve e idempotente para banco já em uso (sem Alembic).
 
@@ -366,6 +461,14 @@ def _ensure_columns(engine):
     wanted = {
         "users": {
             "session_version": "INTEGER DEFAULT 0",
+            "totp_secret": "VARCHAR(64) DEFAULT ''",
+            "totp_enabled": "BOOLEAN DEFAULT FALSE",
+            "totp_enabled_at": "TIMESTAMP",
+            "totp_recovery_hashes": "TEXT DEFAULT ''",
+            "totp_last_counter": "BIGINT DEFAULT -1",
+        },
+        "audit_log": {
+            "details": "TEXT DEFAULT ''",
         },
         "appointments": {
             "confirmation_sent_at": "TIMESTAMP",
@@ -382,6 +485,12 @@ def _ensure_columns(engine):
                 if name not in existing:
                     conn.execute(text(
                         f'ALTER TABLE "{table}" ADD COLUMN "{name}" {ddl}'))
+        # Índices da tela de auditoria (sintaxe válida em PG e SQLite).
+        if insp.has_table("audit_log"):
+            for column in ("created_at", "user_id", "action", "entity"):
+                conn.execute(text(
+                    f'CREATE INDEX IF NOT EXISTS "ix_audit_log_{column}" '
+                    f'ON "audit_log" ("{column}")'))
 
 
 def create_app(db_url=None):
@@ -480,50 +589,126 @@ def create_app(db_url=None):
             return wrapper
         return deco
 
-    def audit(action, entity="", entity_id=None):
-        db.add(AuditLog(user_id=g.user.id if g.user else None, action=action,
-                        entity=entity, entity_id=entity_id))
+    def audit(action, entity="", entity_id=None, details="", user_id=None):
+        db.add(AuditLog(
+            user_id=user_id if user_id is not None
+            else (g.user.id if g.user else None),
+            action=action, entity=entity, entity_id=entity_id,
+            details=(details or "")[:1000]))
 
     # ---------------- autenticação ----------------
+    def login_attempts_blocked(username):
+        """Limite no banco: vale entre workers e sobrevive a restart.
+        Mesma janela/limite de antes: 8 falhas em 10 minutos."""
+        cutoff = _now() - timedelta(seconds=600)
+        db.query(LoginAttempt).filter(
+            LoginAttempt.attempted_at < cutoff).delete(
+                synchronize_session=False)
+        db.commit()
+        tries = db.scalar(select(func.count(LoginAttempt.id)).where(
+            LoginAttempt.username == username)) or 0
+        return tries >= 8
+
+    def finish_login(user, next_url, via_2fa=False, recovery_used=False):
+        session.clear()
+        session["uid"] = user.id
+        session["sv"] = user.session_version or 0
+        session["csrf"] = secrets.token_urlsafe(32)
+        session.permanent = True
+        db.query(LoginAttempt).filter(
+            LoginAttempt.username == user.username.lower()).delete(
+                synchronize_session=False)
+        audit("login com 2FA" if via_2fa else "login", "user", user.id,
+              details="código de recuperação usado" if recovery_used else "",
+              user_id=user.id)
+        db.commit()
+        return redirect(local_path(next_url) or url_for("dashboard"))
+
+    def check_second_factor(user, code):
+        """TOTP ou código de recuperação. Retorna 'totp', 'recuperacao'
+        ou None; consome o código (quem chama faz o commit)."""
+        counter = verify_totp(user.totp_secret, code,
+                              last_counter=user.totp_last_counter)
+        if counter is not None:
+            user.totp_last_counter = counter
+            return "totp"
+        hashes = recovery_hashes(user)
+        digest = hash_recovery_code(code)
+        for stored in hashes:
+            if secrets.compare_digest(stored, digest):
+                hashes.remove(stored)
+                user.totp_recovery_hashes = json.dumps(hashes)
+                return "recuperacao"
+        return None
+
     @app.route("/login", methods=["GET", "POST"])
     def login():
         if request.method == "POST":
             username = request.form.get("username", "").strip().lower()
-            # Limite no banco: vale entre workers e sobrevive a restart.
-            # Mesma janela/limite de antes: 8 falhas em 10 minutos.
-            cutoff = _now() - timedelta(seconds=600)
-            db.query(LoginAttempt).filter(
-                LoginAttempt.attempted_at < cutoff).delete(
-                    synchronize_session=False)
-            db.commit()
-            tries = db.scalar(select(func.count(LoginAttempt.id)).where(
-                LoginAttempt.username == username)) or 0
-            if tries >= 8:
+            if login_attempts_blocked(username):
                 flash("Muitas tentativas. Aguarde alguns minutos.", "erro")
                 return render_template("login.html"), 429
             user = db.scalar(select(User).where(
                 func.lower(User.username) == username))
             if user and user.active and check_password_hash(
                     user.password_hash, request.form.get("password", "")):
-                session.clear()
-                session["uid"] = user.id
-                session["sv"] = user.session_version or 0
-                session["csrf"] = secrets.token_urlsafe(32)
-                session.permanent = True
-                db.query(LoginAttempt).filter(
-                    LoginAttempt.username == username).delete(
-                        synchronize_session=False)
-                db.commit()
-                return redirect(local_path(request.args.get("next"))
-                                or url_for("dashboard"))
+                if user.totp_enabled:
+                    # Senha ok, mas a sessão só nasce após o 2º fator.
+                    session.clear()
+                    session["pending_2fa_uid"] = user.id
+                    session["pending_2fa_exp"] = time.time() + 300
+                    session["pending_2fa_next"] = request.args.get("next", "")
+                    session["csrf"] = secrets.token_urlsafe(32)
+                    return redirect(url_for("login_2fa"))
+                return finish_login(user, request.args.get("next"))
             db.add(LoginAttempt(username=username))
             db.commit()
             flash("Usuário ou senha inválidos.", "erro")
         return render_template("login.html")
 
+    @app.route("/login/2fa", methods=["GET", "POST"])
+    def login_2fa():
+        uid = session.get("pending_2fa_uid")
+        user = db.get(User, uid) if uid else None
+        if (not user or not user.active or not user.totp_enabled
+                or time.time() > session.get("pending_2fa_exp", 0)):
+            session.pop("pending_2fa_uid", None)
+            flash("Sessão de login expirada. Entre novamente.", "erro")
+            return redirect(url_for("login"))
+        if request.method == "POST":
+            if login_attempts_blocked(user.username.lower()):
+                flash("Muitas tentativas. Aguarde alguns minutos.", "erro")
+                return render_template("login_2fa.html"), 429
+            result = check_second_factor(
+                user, request.form.get("code", ""))
+            if result:
+                next_url = session.get("pending_2fa_next", "")
+                remaining = len(recovery_hashes(user))
+                response = finish_login(
+                    user, next_url, via_2fa=True,
+                    recovery_used=result == "recuperacao")
+                if result == "recuperacao":
+                    flash("Código de recuperação usado. Restam "
+                          f"{remaining}. Gere novos em Minha conta "
+                          "se estiverem acabando.", "erro")
+                return response
+            db.add(LoginAttempt(username=user.username.lower()))
+            audit("falha no 2FA", "user", user.id, user_id=user.id)
+            db.commit()
+            flash("Código inválido. Confira o app autenticador "
+                  "(ou use um código de recuperação).", "erro")
+        return render_template("login_2fa.html")
+
+    @app.post("/login/2fa/cancelar")
+    def login_2fa_cancel():
+        session.clear()
+        return redirect(url_for("login"))
+
     @app.post("/logout")
     @login_required()
     def logout():
+        audit("logout", "user", g.user.id)
+        db.commit()
         session.clear()
         return redirect(url_for("login"))
 
@@ -556,6 +741,118 @@ def create_app(db_url=None):
                 return redirect(url_for("dashboard"))
         return render_template("change_password.html")
 
+    @app.route("/minha-conta")
+    @login_required()
+    def my_account():
+        return render_template(
+            "minha_conta.html",
+            recovery_remaining=len(recovery_hashes(g.user)))
+
+    @app.post("/minha-conta/2fa/iniciar")
+    @login_required()
+    def totp_setup_start():
+        if g.user.totp_enabled:
+            flash("O 2FA já está ativo na sua conta.", "erro")
+            return redirect(url_for("my_account"))
+        if not check_password_hash(g.user.password_hash,
+                                   request.form.get("password", "")):
+            flash("Senha incorreta.", "erro")
+            return redirect(url_for("my_account"))
+        # O segredo fica só na sessão até ser confirmado com um código;
+        # nada é gravado no banco numa ativação abandonada no meio.
+        session["totp_setup_secret"] = generate_totp_secret()
+        return redirect(url_for("totp_setup"))
+
+    @app.route("/minha-conta/2fa/configurar", methods=["GET", "POST"])
+    @login_required()
+    def totp_setup():
+        secret = session.get("totp_setup_secret")
+        if g.user.totp_enabled or not secret:
+            return redirect(url_for("my_account"))
+        if request.method == "POST":
+            counter = verify_totp(secret, request.form.get("code", ""))
+            if counter is None:
+                flash("Código inválido. Confira o app e tente de novo.",
+                      "erro")
+            else:
+                codes = generate_recovery_codes()
+                g.user.totp_secret = secret
+                g.user.totp_enabled = True
+                g.user.totp_enabled_at = _now()
+                g.user.totp_last_counter = counter
+                g.user.totp_recovery_hashes = json.dumps(
+                    [hash_recovery_code(c) for c in codes])
+                # Outras sessões passam a precisar entrar com 2FA.
+                g.user.session_version = (g.user.session_version or 0) + 1
+                audit("ativar 2FA", "user", g.user.id)
+                db.commit()
+                session.pop("totp_setup_secret", None)
+                session["sv"] = g.user.session_version
+                flash("2FA ativado. Guarde os códigos de recuperação "
+                      "abaixo: eles aparecem só desta vez.", "ok")
+                return render_template(
+                    "minha_conta.html", recovery_codes=codes,
+                    recovery_remaining=len(codes))
+        uri = totp_uri(secret, g.user.username, app.config["CLINIC_NAME"])
+        qr_svg = segno.make(uri, error="m").svg_inline(scale=4)
+        return render_template("totp_setup.html", secret=secret,
+                               qr_svg=qr_svg)
+
+    @app.post("/minha-conta/2fa/cancelar")
+    @login_required()
+    def totp_setup_cancel():
+        session.pop("totp_setup_secret", None)
+        return redirect(url_for("my_account"))
+
+    def _confirm_password_and_code():
+        """Para desativar/regenerar: senha atual + segundo fator válido."""
+        if not check_password_hash(g.user.password_hash,
+                                   request.form.get("password", "")):
+            flash("Senha incorreta.", "erro")
+            return False
+        if not check_second_factor(g.user, request.form.get("code", "")):
+            flash("Código do autenticador (ou de recuperação) inválido.",
+                  "erro")
+            return False
+        return True
+
+    @app.post("/minha-conta/2fa/desativar")
+    @login_required()
+    def totp_disable():
+        if not g.user.totp_enabled:
+            return redirect(url_for("my_account"))
+        if _confirm_password_and_code():
+            g.user.totp_secret = ""
+            g.user.totp_enabled = False
+            g.user.totp_enabled_at = None
+            g.user.totp_recovery_hashes = ""
+            g.user.totp_last_counter = -1
+            g.user.session_version = (g.user.session_version or 0) + 1
+            audit("desativar 2FA", "user", g.user.id)
+            db.commit()
+            session["sv"] = g.user.session_version
+            flash("2FA desativado.", "ok")
+        return redirect(url_for("my_account"))
+
+    @app.post("/minha-conta/2fa/recuperacao")
+    @login_required()
+    def totp_regenerate_recovery():
+        if not g.user.totp_enabled:
+            return redirect(url_for("my_account"))
+        if _confirm_password_and_code():
+            codes = generate_recovery_codes()
+            g.user.totp_recovery_hashes = json.dumps(
+                [hash_recovery_code(c) for c in codes])
+            audit("gerar novos códigos de recuperação 2FA", "user",
+                  g.user.id)
+            db.commit()
+            flash("Novos códigos gerados (os antigos deixaram de valer). "
+                  "Eles aparecem só desta vez.", "ok")
+            return render_template("minha_conta.html",
+                                   recovery_codes=codes,
+                                   recovery_remaining=len(codes))
+        return redirect(url_for("my_account"))
+
     @app.route("/usuarios", methods=["GET", "POST"])
     @login_required("admin")
     def users():
@@ -571,10 +868,14 @@ def create_app(db_url=None):
                     func.lower(User.username) == username)):
                 flash("Já existe usuário com esse login.", "erro")
             else:
-                db.add(User(username=username,
-                            name=request.form.get("name", "").strip() or username,
-                            role=role, password_hash=generate_password_hash(pw)))
-                audit("criar usuário", "user")
+                new_user = User(
+                    username=username,
+                    name=request.form.get("name", "").strip() or username,
+                    role=role, password_hash=generate_password_hash(pw))
+                db.add(new_user)
+                db.flush()
+                audit("criar usuário", "user", new_user.id,
+                      details=f"login {username}, perfil {role}")
                 db.commit()
                 flash("Usuário criado.", "ok")
                 return redirect(url_for("users"))
@@ -589,9 +890,263 @@ def create_app(db_url=None):
             flash("Você não pode inativar o próprio usuário.", "erro")
         else:
             u.active = not u.active
-            audit("alternar usuário", "user", u.id)
+            audit("alternar usuário", "user", u.id,
+                  details=f"{u.username} {'ativado' if u.active else 'inativado'}")
             db.commit()
         return redirect(url_for("users"))
+
+    @app.post("/usuarios/<int:uid>/resetar-2fa")
+    @login_required("admin")
+    def user_reset_2fa(uid):
+        u = db.get(User, uid) or abort(404)
+        if u.id == g.user.id:
+            flash("Para a sua própria conta, use Minha conta.", "erro")
+        elif not u.totp_enabled:
+            flash("Esse usuário não tem 2FA ativo.", "erro")
+        else:
+            u.totp_secret = ""
+            u.totp_enabled = False
+            u.totp_enabled_at = None
+            u.totp_recovery_hashes = ""
+            u.totp_last_counter = -1
+            # Encerra as sessões dele: próximo login só com senha,
+            # e ele deve reativar o 2FA em Minha conta.
+            u.session_version = (u.session_version or 0) + 1
+            audit("resetar 2FA de usuário", "user", u.id,
+                  details=f"login {u.username}")
+            db.commit()
+            flash(f"2FA de {u.name} resetado. Peça para reativar em "
+                  "Minha conta no próximo acesso.", "ok")
+        return redirect(url_for("users"))
+
+    # ---------------- auditoria (só admin) ----------------
+    @app.route("/auditoria")
+    @login_required("admin")
+    def audit_page():
+        per_page = 50
+        try:
+            page = max(1, int(request.args.get("pagina", 1)))
+        except ValueError:
+            page = 1
+        user_id = request.args.get("usuario", "")
+        action_q = request.args.get("acao", "").strip()
+        entity_q = request.args.get("entidade", "").strip()
+        date_from = request.args.get("de", "").strip()
+        date_to = request.args.get("ate", "").strip()
+        stmt = select(AuditLog)
+        count_stmt = select(func.count(AuditLog.id))
+        filters = []
+        if user_id.isdigit():
+            filters.append(AuditLog.user_id == int(user_id))
+        if action_q:
+            filters.append(AuditLog.action.ilike(f"%{action_q}%"))
+        if entity_q:
+            filters.append(AuditLog.entity == entity_q)
+        # created_at é UTC; o filtro de período é em data local (SP).
+        for value, is_end in ((date_from, False), (date_to, True)):
+            if not value:
+                continue
+            try:
+                day = date.fromisoformat(value)
+            except ValueError:
+                continue
+            local = datetime.combine(
+                day + timedelta(days=1) if is_end else day,
+                datetime.min.time(), tzinfo=LOCAL_TZ)
+            utc_naive = local.astimezone(timezone.utc).replace(tzinfo=None)
+            filters.append(AuditLog.created_at < utc_naive if is_end
+                           else AuditLog.created_at >= utc_naive)
+        for f in filters:
+            stmt = stmt.where(f)
+            count_stmt = count_stmt.where(f)
+        total = db.scalar(count_stmt) or 0
+        pages = max(1, (total + per_page - 1) // per_page)
+        page = min(page, pages)
+        rows = db.scalars(stmt.order_by(AuditLog.created_at.desc(),
+                                        AuditLog.id.desc())
+                          .limit(per_page)
+                          .offset((page - 1) * per_page)).all()
+        entities = sorted({e for e in db.scalars(
+            select(AuditLog.entity).distinct()) if e})
+        return render_template(
+            "auditoria.html", rows=rows, total=total, page=page,
+            pages=pages, entities=entities,
+            all_users=db.scalars(select(User).order_by(User.name)).all(),
+            filtros={"usuario": user_id, "acao": action_q,
+                     "entidade": entity_q, "de": date_from,
+                     "ate": date_to})
+
+    # ---------------- exportação completa (só admin) ----------------
+    def _csv_bytes(headers, rows):
+        def cell(value):
+            if value is None:
+                return ""
+            if isinstance(value, bool):
+                return "sim" if value else "não"
+            if isinstance(value, (datetime, date)):
+                return value.isoformat(sep=" ") \
+                    if isinstance(value, datetime) else value.isoformat()
+            text_value = str(value)
+            # Evita fórmula executável ao abrir no Excel/planilha.
+            if text_value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+                return "'" + text_value
+            return text_value
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf, delimiter=";")
+        writer.writerow(headers)
+        for row in rows:
+            writer.writerow([cell(v) for v in row])
+        # utf-8-sig: Excel em pt-BR abre acentos sem configuração.
+        return buf.getvalue().encode("utf-8-sig")
+
+    @app.get("/exportar")
+    @login_required("admin")
+    def export_data():
+        """Zip com CSVs de tudo (sem senhas nem segredos de 2FA).
+
+        Serve para portabilidade/LGPD e como cópia legível; NÃO
+        substitui o backup do banco (deploy/backup-db.sh).
+        """
+        patients = db.scalars(select(Patient).order_by(Patient.id)).all()
+        users_all = db.scalars(select(User).order_by(User.id)).all()
+        patient_name = {p.id: p.name for p in patients}
+        user_name = {u.id: u.name for u in users_all}
+        products = db.scalars(select(Product).order_by(Product.id)).all()
+        product_name = {p.id: p.name for p in products}
+        appointments = db.scalars(
+            select(Appointment).order_by(Appointment.id)).all()
+        evolutions = db.scalars(
+            select(Evolution).order_by(Evolution.id)).all()
+        budgets = db.scalars(select(Budget).order_by(Budget.id)).all()
+        budget_items = db.scalars(
+            select(BudgetItem).order_by(BudgetItem.id)).all()
+        payments = db.scalars(select(Payment).order_by(Payment.id)).all()
+        lots = db.scalars(select(StockLot).order_by(StockLot.id)).all()
+        movements = db.scalars(
+            select(StockMovement).order_by(StockMovement.id)).all()
+        conversations = db.scalars(
+            select(WaConversation).order_by(WaConversation.id)).all()
+
+        datasets = [
+            ("pacientes.csv",
+             ["id", "nome", "cpf", "nascimento", "telefone", "email",
+              "endereco", "tipo", "convenio", "carteirinha", "alertas",
+              "consentimento_contato", "consentimento_em", "ativo",
+              "criado_em"],
+             [(p.id, p.name, p.cpf, p.birth_date, p.phone, p.email,
+               p.address, p.payer_type, p.insurer, p.insurer_card,
+               p.alerts, p.consent_contact, p.consent_at, p.active,
+               p.created_at) for p in patients]),
+            ("anamnese.csv",
+             ["paciente_id", "paciente", "anamnese", "atualizada_em"],
+             [(p.id, p.name, p.anamnesis, p.anamnesis_updated_at)
+              for p in patients if p.anamnesis]),
+            ("agenda.csv",
+             ["id", "paciente_id", "paciente", "dentista_id", "dentista",
+              "inicio", "duracao_min", "procedimento", "status",
+              "observacoes", "confirmacao_enviada_em", "canal_confirmacao"],
+             [(a.id, a.patient_id, patient_name.get(a.patient_id, ""),
+               a.dentist_id, user_name.get(a.dentist_id, ""), a.starts_at,
+               a.duration_min, a.procedure, a.status, a.notes,
+               a.confirmation_sent_at, a.confirmation_channel)
+              for a in appointments]),
+            ("evolucoes.csv",
+             ["id", "paciente_id", "paciente", "dentista_id", "dentista",
+              "dente", "procedimento", "evolucao", "criado_em"],
+             [(e.id, e.patient_id, patient_name.get(e.patient_id, ""),
+               e.dentist_id, user_name.get(e.dentist_id, ""), e.tooth,
+               e.procedure, e.notes, e.created_at) for e in evolutions]),
+            ("orcamentos.csv",
+             ["id", "paciente_id", "paciente", "status", "observacoes",
+              "total_centavos", "criado_em"],
+             [(b.id, b.patient_id, patient_name.get(b.patient_id, ""),
+               b.status, b.notes, b.total_cents, b.created_at)
+              for b in budgets]),
+            ("orcamento_itens.csv",
+             ["id", "orcamento_id", "descricao", "dente", "quantidade",
+              "valor_unitario_centavos"],
+             [(i.id, i.budget_id, i.description, i.tooth, i.qty,
+               i.unit_cents) for i in budget_items]),
+            ("pagamentos.csv",
+             ["id", "paciente_id", "paciente", "orcamento_id",
+              "valor_centavos", "forma", "pago_em", "observacoes",
+              "registrado_por"],
+             [(p.id, p.patient_id, patient_name.get(p.patient_id, ""),
+               p.budget_id, p.amount_cents, p.method, p.paid_at, p.notes,
+               user_name.get(p.created_by, "")) for p in payments]),
+            ("produtos.csv",
+             ["id", "nome", "categoria", "unidade", "estoque_minimo",
+              "local", "saldo_total", "ativo"],
+             [(p.id, p.name, p.category, p.unit, p.min_stock, p.location,
+               p.balance, p.active) for p in products]),
+            ("estoque_lotes.csv",
+             ["id", "produto_id", "produto", "codigo", "lote", "validade",
+              "fornecedor", "custo_unitario_centavos", "quantidade_entrada",
+              "saldo", "recebido_em"],
+             [(l.id, l.product_id, product_name.get(l.product_id, ""),
+               l.code, l.batch, l.expiry, l.supplier, l.unit_cost_cents,
+               l.qty_in, l.qty_balance, l.received_at) for l in lots]),
+            ("estoque_movimentos.csv",
+             ["id", "lote_id", "produto", "tipo", "quantidade", "motivo",
+              "usuario", "criado_em"],
+             [(m.id, m.lot_id,
+               product_name.get(m.lot.product_id, "") if m.lot else "",
+               m.kind, m.qty, m.reason, user_name.get(m.user_id, ""),
+               m.created_at) for m in movements]),
+            # Resumo das conversas (sem o corpo das mensagens).
+            ("whatsapp_conversas.csv",
+             ["id", "telefone", "contato", "paciente_id", "paciente",
+              "mensagens_recebidas", "mensagens_enviadas",
+              "automacao_pausada", "opt_out", "ultima_mensagem_em",
+              "demanda_aberta_categoria", "demanda_aberta_status",
+              "oportunidades", "criada_em"],
+             [(c.id, c.phone, c.contact_name, c.patient_id,
+               patient_name.get(c.patient_id, ""),
+               sum(1 for m in c.messages if m.direction == "in"),
+               sum(1 for m in c.messages if m.direction == "out"),
+               c.automation_paused, c.opt_out, c.last_message_at,
+               c.open_demand.category if c.open_demand else "",
+               c.open_demand.status if c.open_demand else "",
+               len(c.opportunities), c.created_at)
+              for c in conversations]),
+            ("usuarios.csv",
+             ["id", "login", "nome", "perfil", "ativo", "2fa_ativo",
+              "criado_em"],
+             [(u.id, u.username, u.name, u.role, u.active,
+               bool(u.totp_enabled), u.created_at) for u in users_all]),
+        ]
+        generated_at = _now()
+        counts = {name: len(rows) for name, _h, rows in datasets}
+        metadata = {
+            "formato": "loddi-exportacao-v1",
+            "clinica": app.config["CLINIC_NAME"],
+            "gerado_em_utc": generated_at.isoformat() + "Z",
+            "gerado_em_sao_paulo": fmt_localtime(generated_at),
+            "gerado_por": g.user.username,
+            "arquivos": counts,
+            "total_registros": sum(counts.values()),
+            "csv": "separador ';', UTF-8 com BOM, valores monetários "
+                   "em centavos",
+            "observacoes": "Sem senhas, sem segredos/códigos de 2FA e "
+                           "sem o corpo das mensagens de WhatsApp "
+                           "(só o resumo das conversas). Não substitui "
+                           "o backup do banco de dados.",
+        }
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for name, headers, rows in datasets:
+                zf.writestr(name, _csv_bytes(headers, rows))
+            zf.writestr("metadados.json", json.dumps(
+                metadata, ensure_ascii=False, indent=2))
+        buf.seek(0)
+        audit("exportar dados", "exportacao",
+              details=f"{metadata['total_registros']} registros em "
+                      f"{len(datasets)} CSVs")
+        db.commit()
+        stamp = datetime.now(LOCAL_TZ).strftime("%Y%m%d-%H%M")
+        return send_file(buf, mimetype="application/zip",
+                         as_attachment=True,
+                         download_name=f"loddi-exportacao-{stamp}.zip")
 
     # ---------------- dashboard ----------------
     @app.route("/")
@@ -688,6 +1243,8 @@ def create_app(db_url=None):
         # Cadastro/orçamentos/consultas. O prontuário (anamnese e
         # evoluções) fica em rota própria, só dentista/admin (LGPD).
         p = db.get(Patient, pid) or abort(404)
+        audit("visualizar paciente", "patient", p.id)
+        db.commit()
         return render_template(
             "patient_detail.html", p=p,
             appointments=sorted(p.appointments, key=lambda a: a.starts_at,
@@ -896,6 +1453,8 @@ def create_app(db_url=None):
     @app.route("/financeiro")
     @login_required("admin", "financeiro")
     def finance():
+        audit("visualizar financeiro", "financeiro")
+        db.commit()
         month = request.args.get("mes", date.today().strftime("%Y-%m"))
         try:
             first = date.fromisoformat(month + "-01")
@@ -1026,6 +1585,8 @@ def create_app(db_url=None):
     @login_required()
     def stock_label(lot_id):
         lot = db.get(StockLot, lot_id) or abort(404)
+        audit("visualizar etiqueta estoque", "stock_lot", lot.id)
+        db.commit()
         base = app.config["PUBLIC_URL"] or request.url_root.rstrip("/")
         qr_content = f"{base}/estoque?codigo={lot.code}"
         qr_svg = segno.make(qr_content, error="m").svg_inline(scale=4)
@@ -1546,6 +2107,7 @@ def create_app(db_url=None):
                   "de confirmação pela agenda.", "erro")
         else:
             wa_send_text(conv, body, intent="humano", sent_by=g.user.id)
+            audit("responder whatsapp", "wa_conversation", conv.id)
             if conv.open_demand:
                 conv.open_demand.status = "em_atendimento"
                 conv.open_demand.assigned_to = g.user.id
@@ -1582,6 +2144,8 @@ def create_app(db_url=None):
     def whatsapp_automation(cid):
         conv = db.get(WaConversation, cid) or abort(404)
         conv.automation_paused = request.form.get("paused") == "1"
+        audit("automação whatsapp", "wa_conversation", conv.id,
+              details="pausada" if conv.automation_paused else "retomada")
         db.commit()
         flash("Automação pausada nesta conversa (humano no comando)."
               if conv.automation_paused else "Automação retomada.", "ok")
@@ -1619,6 +2183,8 @@ def create_app(db_url=None):
         if request.form.get("status") in OPPORTUNITY_STATUS:
             opp.status = request.form["status"]
             opp.updated_at = _now()
+            audit(f"oportunidade whatsapp {opp.status}",
+                  "wa_opportunity", opp.id)
             db.commit()
         return redirect(url_for("whatsapp_detail", cid=opp.conversation_id))
 
@@ -1684,6 +2250,9 @@ def create_app(db_url=None):
     def appointment_whatsapp_confirmation(aid):
         a = db.get(Appointment, aid) or abort(404)
         ok, message = wa_send_confirmation(a, sent_by=g.user.id)
+        audit("enviar confirmação whatsapp", "appointment", a.id,
+              details="ok" if ok else message)
+        db.commit()
         flash(message, "ok" if ok else "erro")
         return redirect(local_path(request.form.get("back")) or url_for(
             "agenda", dia=a.starts_at.date().isoformat()))
@@ -1692,6 +2261,9 @@ def create_app(db_url=None):
     @login_required("admin", "recepcao")
     def whatsapp_send_confirmations():
         sent, skipped = wa_send_pending_confirmations()
+        audit("enviar confirmações whatsapp em lote", "whatsapp",
+              details=f"enviadas={sent} ignoradas={skipped}")
+        db.commit()
         flash(f"Confirmações WhatsApp: {sent} enviada(s), "
               f"{skipped} ignorada(s) (sem consentimento/telefone, já "
               "enviada ou fora da janela sem template).", "ok")

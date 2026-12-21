@@ -19,13 +19,20 @@
   </form>
 </section>
 <section class="cartao">
-<table><tr><th>Nome</th><th>Login</th><th>Perfil</th><th>Status</th><th></th></tr>
+<table><tr><th>Nome</th><th>Login</th><th>Perfil</th><th>Status</th><th>2FA</th><th></th></tr>
 {% for u in users %}
 <tr><td>{{ u.name }}</td><td>{{ u.username }}</td><td>{{ roles[u.role] }}</td>
 <td>{{ 'ativo' if u.active else 'inativo' }}</td>
+<td>{% if u.totp_enabled %}<span class="status confirmado">ativo</span>{% else %}<span class="mutado">—</span>{% endif %}</td>
 <td><form class="inline" method="post" action="{{ url_for('user_toggle', uid=u.id) }}">
   <input type="hidden" name="csrf" value="{{ csrf }}">
-  <button type="submit">{{ 'Inativar' if u.active else 'Reativar' }}</button></form></td></tr>
+  <button type="submit">{{ 'Inativar' if u.active else 'Reativar' }}</button></form>
+{% if u.totp_enabled and u.id != user.id %}
+<form class="inline" method="post" action="{{ url_for('user_reset_2fa', uid=u.id) }}"
+      onsubmit="return confirm('Resetar o 2FA de {{ u.name }}? As sessões dele serão encerradas e ele precisará reativar em Minha conta.')">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button type="submit">Resetar 2FA</button></form>
+{% endif %}</td></tr>
 {% endfor %}</table>
 </section>
 {% endblock %}

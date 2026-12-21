@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Minha conta</h1>
+<section class="cartao">
+  <h2>{{ user.name }} ({{ user.username }}) — {{ roles[user.role] }}</h2>
+  <p><a class="botao" href="{{ url_for('change_password') }}">Trocar minha senha</a></p>
+</section>
+
+{% if recovery_codes %}
+<section class="cartao">
+  <h2>⚠️ Códigos de recuperação — guarde agora</h2>
+  <p>Eles aparecem <strong>só desta vez</strong> e cada um vale para um
+  único login sem o celular. Guarde fora do computador (papel na gaveta
+  trancada, gerenciador de senhas). Não compartilhe.</p>
+  <p style="font-family:monospace;font-size:1.1rem;line-height:1.9">
+    {% for code in recovery_codes %}{{ code }}<br>{% endfor %}
+  </p>
+</section>
+{% endif %}
+
+<section class="cartao">
+  <h2>Verificação em duas etapas (2FA)</h2>
+  {% if user.totp_enabled %}
+  <p>Status: <span class="status confirmado">ativo</span>
+     desde {{ user.totp_enabled_at|localtime }} ·
+     códigos de recuperação restantes: <strong>{{ recovery_remaining }}</strong></p>
+  <p class="mutado">A cada login, além da senha, o sistema pede o código
+  do app autenticador. Se trocar de celular, desative aqui (com o código
+  atual) e ative de novo no aparelho novo — ou peça o reset a um admin.</p>
+
+  <h3>Gerar novos códigos de recuperação</h3>
+  <form method="post" action="{{ url_for('totp_regenerate_recovery') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Senha atual <input type="password" name="password" required autocomplete="current-password"></label>
+      <label>Código do autenticador <input name="code" required autocomplete="one-time-code" inputmode="numeric"></label>
+    </div>
+    <button type="submit">Gerar novos códigos (invalida os antigos)</button>
+  </form>
+
+  <h3>Desativar o 2FA</h3>
+  <form method="post" action="{{ url_for('totp_disable') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="linha">
+      <label>Senha atual <input type="password" name="password" required autocomplete="current-password"></label>
+      <label>Código do autenticador <input name="code" required autocomplete="one-time-code"></label>
+    </div>
+    <button type="submit">Desativar 2FA</button>
+  </form>
+  {% else %}
+  <p>Status: <span class="status">desativado</span></p>
+  <p class="mutado">Com o 2FA, entrar exige a senha <strong>e</strong> um
+  código temporário do seu celular. Recomendado para todos, em especial
+  admin e dentistas (prontuário). Você vai precisar de um app
+  autenticador (Google/Microsoft Authenticator, Authy).</p>
+  <form method="post" action="{{ url_for('totp_setup_start') }}">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Confirme sua senha para começar
+      <input type="password" name="password" required autocomplete="current-password"></label>
+    <button class="primario" type="submit">Ativar 2FA</button>
+  </form>
+  {% endif %}
+</section>
+{% endblock %}
